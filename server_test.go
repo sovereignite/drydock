@@ -7,9 +7,7 @@ package drydock
 import (
 	"context"
 	"errors"
-	"net/netip"
-	"path/filepath"
-	"reflect"
+	"strings"
 	"testing"
 
 	pb "github.com/sovereignite/signal/v1"
@@ -18,103 +16,89 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
-func TestServerExposesCommittedBootstrapOperations(t *testing.T) {
-	t.Parallel()
-
-	serverType := reflect.TypeFor[*Server]()
-	exportedMethods := make([]string, 0, serverType.NumMethod())
-	for index := range serverType.NumMethod() {
-		method := serverType.Method(index)
-		exportedMethods = append(exportedMethods, method.Name)
-	}
-	want := []string{"GetStatus", "RegisterGrpcServer", "StartBootstrap"}
-	if !reflect.DeepEqual(exportedMethods, want) {
-		t.Fatalf("exported Server methods = %#v, want %#v", exportedMethods, want)
-	}
-}
-
-func TestServerSetsUpTheClusterForTheULAInTheRequest(t *testing.T) {
-	t.Parallel()
-
-	config := validTestConfiguration()
-	store, err := NewFileJournalStore(
-		filepath.Join(secureTempDir(t), "journal.json"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var opened []netip.Prefix
-	server, err := NewServer(func(ula netip.Prefix) (*Coordinator, error) {
-		opened = append(opened, ula)
-		return newTestCoordinator(
-			t,
-			config,
-			store,
-			newFakeUpstreams(config),
-			&fakePreparedPublisher{},
-			coordinatorHooks{},
-		), nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+func checkStatus(t *testing.T, server *Server, state pb.BootstrapState, step, message string) {
+	t.Helper()
 	current, err := server.GetStatus(context.Background(), &emptypb.Empty{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if current.State != pb.BootstrapState_BOOTSTRAP_STATE_NOT_STARTED {
-		t.Fatalf("initial status = %#v", current)
+	if current.GetState() != state || current.GetCurrentStep() != step ||
+		!strings.Contains(current.GetMessage(), message) {
+		t.Fatalf("status = %v, want %s at %q with %q", current, state, step, message)
 	}
-	request := &pb.StartBootstrapRequest{Ula: config.ULA.String()}
-	for range 2 {
-		response, err := server.StartBootstrap(context.Background(), request)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(response.GetSteps()) != len(orderedSteps) {
-			t.Fatalf("got %d step results, want %d", len(response.GetSteps()), len(orderedSteps))
-		}
-		for index, step := range response.GetSteps() {
-			if step.GetName() != string(orderedSteps[index]) || step.GetCompletedAt().AsTime().IsZero() {
-				t.Errorf("step %d = %v, want %q", index, step, orderedSteps[index])
-			}
-		}
-	}
-	if len(opened) != 1 || opened[0] != config.ULA {
-		t.Fatalf("coordinator opened for %v", opened)
-	}
-	current, err = server.GetStatus(context.Background(), &emptypb.Empty{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if current.State != pb.BootstrapState_BOOTSTRAP_STATE_COMPLETE {
-		t.Fatalf("final status = %#v", current)
-	}
-	if _, err := server.StartBootstrap(
-		context.Background(),
-		&pb.StartBootstrapRequest{Ula: "fd00:1:2::/48"},
-	); status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("second ULA = %v, want FailedPrecondition", err)
+	if hasTime := current.GetUpdatedAt() != nil; hasTime != (state != pb.BootstrapState_BOOTSTRAP_STATE_NOT_STARTED) {
+		t.Fatalf("status = %v, updated_at is wrong", current)
 	}
 }
 
-func TestServerRejectsMissingInput(t *testing.T) {
+func TestStartBootstrapReturnsEachStepOnEveryCall(t *testing.T) {
 	t.Parallel()
 
-	if _, err := NewServer(nil); err == nil {
-		t.Fatal("NewServer(nil) succeeded")
+	cluster := &fakeCluster{addresses: ownAddresses}
+	server := NewServer(cluster.machine())
+	checkStatus(t, server, pb.BootstrapState_BOOTSTRAP_STATE_NOT_STARTED, "", "not started")
+	for range 2 {
+		response, err := server.StartBootstrap(t.Context(), &pb.StartBootstrapRequest{Ula: testULA})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(response.GetSteps()) != len(steps) {
+			t.Fatalf("steps = %v", response.GetSteps())
+		}
+		for index, result := range response.GetSteps() {
+			if result.GetName() != steps[index].name || result.GetCompletedAt().GetSeconds() < 1797000000 {
+				t.Errorf("step %d = %v, want %q", index, result, steps[index].name)
+			}
+		}
+		checkStatus(t, server, pb.BootstrapState_BOOTSTRAP_STATE_COMPLETE, addressCheck, "is set up")
+		cluster.exists = true
 	}
-	server, err := NewServer(func(netip.Prefix) (*Coordinator, error) {
-		t.Error("the coordinator was opened without a ULA")
-		return nil, errors.New("unexpected")
-	})
-	if err != nil {
-		t.Fatal(err)
+}
+
+func TestGetStatusFollowsStartBootstrap(t *testing.T) {
+	t.Parallel()
+
+	cluster := &fakeCluster{addresses: ownAddresses}
+	machine := cluster.machine()
+	server := NewServer(machine)
+	machine.run = func(ctx context.Context, program string, arguments ...string) (string, error) {
+		if arguments[len(arguments)-1] == cniUnit && arguments[1] == "start" {
+			checkStatus(t, server, pb.BootstrapState_BOOTSTRAP_STATE_IN_PROGRESS, "cni", "being set up")
+			return "", errors.New("no network")
+		}
+		return cluster.run(ctx, program, arguments...)
 	}
-	if _, err := server.StartBootstrap(
-		context.Background(),
-		&pb.StartBootstrapRequest{},
-	); status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("StartBootstrap() without a ULA = %v, want InvalidArgument", err)
+	_, err := server.StartBootstrap(t.Context(), &pb.StartBootstrapRequest{Ula: testULA})
+	if err == nil || !strings.HasPrefix(err.Error(), "cni: ") || !strings.Contains(err.Error(), "no network") {
+		t.Fatalf("StartBootstrap() = %v", err)
 	}
+	checkStatus(t, server, pb.BootstrapState_BOOTSTRAP_STATE_FAILED, "cni", "no network")
+}
+
+func TestStartBootstrapDoesNotReportAClusterWithForeignAddresses(t *testing.T) {
+	t.Parallel()
+
+	server := NewServer((&fakeCluster{addresses: fixedAddresses}).machine())
+	response, err := server.StartBootstrap(t.Context(), &pb.StartBootstrapRequest{Ula: testULA})
+	if status.Code(err) != codes.FailedPrecondition || response != nil {
+		t.Fatalf("StartBootstrap() = %v, %v, want FailedPrecondition", response, err)
+	}
+	checkStatus(t, server, pb.BootstrapState_BOOTSTRAP_STATE_FAILED, addressCheck, "fdee:7e57::1")
+}
+
+func TestStartBootstrapNeedsAULA(t *testing.T) {
+	t.Parallel()
+
+	cluster := &fakeCluster{}
+	server := NewServer(cluster.machine())
+	for _, ula := range []string{"", "fd00::1", "fd00::/56", "fd00::1/48", "fc00::/48", "2001:db8::/48", "253.0.0.0/8"} {
+		_, err := server.StartBootstrap(t.Context(), &pb.StartBootstrapRequest{Ula: ula})
+		if status.Code(err) != codes.InvalidArgument {
+			t.Errorf("StartBootstrap(%q) = %v, want InvalidArgument", ula, err)
+		}
+	}
+	if len(cluster.started) != 0 {
+		t.Errorf("started %q without a ULA", cluster.started)
+	}
+	checkStatus(t, server, pb.BootstrapState_BOOTSTRAP_STATE_NOT_STARTED, "", "not started")
 }

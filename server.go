@@ -2,13 +2,17 @@
 //
 // Copyright (C) 2026 Sovereignite contributors
 
+// Package drydock sets up the Kubernetes cluster in a systemd-nspawn machine and
+// answers the sovereignite.v1.Bootstrap calls.
 package drydock
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"sync"
+	"time"
 
 	pb "github.com/sovereignite/signal/v1"
 	"google.golang.org/grpc"
@@ -18,103 +22,85 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// Server exposes only the two operations on the committed Bootstrap service.
+// Server answers the calls of the Bootstrap service.
 type Server struct {
 	pb.UnimplementedBootstrapServer
 
-	open func(ula netip.Prefix) (*Coordinator, error)
+	machine *Machine
 
-	mu          sync.Mutex
-	ula         netip.Prefix
-	coordinator *Coordinator
+	// setup lets one StartBootstrap call run at a time.
+	setup sync.Mutex
+
+	mu sync.Mutex
+	// current is what GetStatus returns. It lives as long as the process.
+	current *pb.BootstrapStatus
 }
 
-// NewServer returns a server that opens the coordinator for the ULA in the
-// first StartBootstrap call.
-func NewServer(open func(ula netip.Prefix) (*Coordinator, error)) (*Server, error) {
-	if open == nil {
-		return nil, errors.New("bootstrap coordinator is required")
-	}
-	return &Server{open: open}, nil
-}
-
-// GetStatus implements the committed Bootstrap.GetStatus domain operation.
-func (s *Server) GetStatus(
-	ctx context.Context,
-	_ *emptypb.Empty,
-) (*pb.BootstrapStatus, error) {
-	if s == nil {
-		return nil, errors.New("bootstrap server is not configured")
-	}
-	s.mu.Lock()
-	coordinator := s.coordinator
-	s.mu.Unlock()
-	if coordinator == nil {
-		return &pb.BootstrapStatus{
+// NewServer returns a server that sets up the cluster in the given machine.
+func NewServer(machine *Machine) *Server {
+	return &Server{
+		machine: machine,
+		current: &pb.BootstrapStatus{
 			State:   pb.BootstrapState_BOOTSTRAP_STATE_NOT_STARTED,
 			Message: "bootstrap has not started",
-		}, nil
+		},
 	}
-	current, err := coordinator.GetStatus(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return &pb.BootstrapStatus{
-		State:       domainStateToProto(current.State),
-		CurrentStep: string(current.CurrentStep),
-		Message:     current.Message,
-		UpdatedAt:   timestamppb.New(current.UpdatedAt),
-	}, nil
 }
 
-// StartBootstrap implements the committed Bootstrap.StartBootstrap domain
-// operation and returns the result of each step.
+// GetStatus returns where the last StartBootstrap call of this process is.
+func (s *Server) GetStatus(context.Context, *emptypb.Empty) (*pb.BootstrapStatus, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.current, nil
+}
+
+// StartBootstrap sets up the cluster, or brings back the one that is there,
+// and returns the result of each step. The error names the step that failed.
 func (s *Server) StartBootstrap(
 	ctx context.Context,
 	request *pb.StartBootstrapRequest,
 ) (*pb.StartBootstrapResponse, error) {
-	if s == nil {
-		return nil, errors.New("bootstrap server is not configured")
-	}
-	ula, err := netip.ParsePrefix(request.GetUla())
+	ula, err := parseULA(request.GetUla())
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	coordinator, err := s.coordinatorFor(ula)
+	s.setup.Lock()
+	defer s.setup.Unlock()
+
+	var current string
+	results, err := setUpCluster(ctx, s.machine, ula, func(name string) {
+		current = name
+		s.setStatus(pb.BootstrapState_BOOTSTRAP_STATE_IN_PROGRESS, name, "the cluster is being set up")
+	})
 	if err != nil {
+		s.setStatus(pb.BootstrapState_BOOTSTRAP_STATE_FAILED, current, err.Error())
+		if errors.Is(err, errForeignAddresses) {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
 		return nil, err
 	}
-	if err := coordinator.StartBootstrap(ctx); err != nil {
-		return nil, err
-	}
-	steps, err := coordinator.CompletedSteps()
-	if err != nil {
-		return nil, err
-	}
+	s.setStatus(pb.BootstrapState_BOOTSTRAP_STATE_COMPLETE, current, "the cluster is set up")
+
 	response := &pb.StartBootstrapResponse{}
-	for _, step := range steps {
+	for _, result := range results {
 		response.Steps = append(response.Steps, &pb.BootstrapStep{
-			Name:        string(step.Step),
-			CompletedAt: timestamppb.New(step.CompletedAt),
+			Name:        result.name,
+			CompletedAt: timestamppb.New(result.completedAt),
 		})
 	}
 	return response, nil
 }
 
-func (s *Server) coordinatorFor(ula netip.Prefix) (*Coordinator, error) {
+// setStatus replaces the status; a returned one is never changed.
+func (s *Server) setStatus(state pb.BootstrapState, step, message string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.coordinator == nil {
-		coordinator, err := s.open(ula)
-		if err != nil {
-			return nil, status.Error(codes.FailedPrecondition, err.Error())
-		}
-		s.coordinator, s.ula = coordinator, ula
+	s.current = &pb.BootstrapStatus{
+		State:       state,
+		CurrentStep: step,
+		Message:     message,
+		UpdatedAt:   timestamppb.New(time.Now()),
 	}
-	if s.ula != ula {
-		return nil, status.Errorf(codes.FailedPrecondition, "the cluster is being set up with %s", s.ula)
-	}
-	return s.coordinator, nil
 }
 
 // RegisterGrpcServer registers the Bootstrap service on the supplied gRPC
@@ -123,17 +109,13 @@ func (s *Server) RegisterGrpcServer(grpcServer *grpc.Server) {
 	pb.RegisterBootstrapServer(grpcServer, s)
 }
 
-func domainStateToProto(state StatusState) pb.BootstrapState {
-	switch state {
-	case StatusNotStarted:
-		return pb.BootstrapState_BOOTSTRAP_STATE_NOT_STARTED
-	case StatusInProgress:
-		return pb.BootstrapState_BOOTSTRAP_STATE_IN_PROGRESS
-	case StatusComplete:
-		return pb.BootstrapState_BOOTSTRAP_STATE_COMPLETE
-	case StatusFailed:
-		return pb.BootstrapState_BOOTSTRAP_STATE_FAILED
-	default:
-		return pb.BootstrapState_BOOTSTRAP_STATE_UNSPECIFIED
+func parseULA(value string) (netip.Prefix, error) {
+	ula, err := netip.ParsePrefix(value)
+	if err != nil {
+		return netip.Prefix{}, err
 	}
+	if !ula.Addr().Is6() || ula.Addr().As16()[0] != 0xfd || ula.Bits() != 48 || ula != ula.Masked() {
+		return netip.Prefix{}, fmt.Errorf("%s is not a /48 in fd00::/8", value)
+	}
+	return ula, nil
 }
