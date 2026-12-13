@@ -9,9 +9,19 @@ import (
 	"fmt"
 	"log/slog"
 	"time"
+
+	pb "github.com/sovereignite/signal/v1"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// step is one step of the cluster setup: a unit of the Kubernetes machine.
+// cluster is what the steps of the setup work with.
+type cluster struct {
+	machine   *Machine
+	addresses clusterAddresses
+}
+
+// step is one step of the cluster setup. Each one is a unit of the Kubernetes
+// machine.
 //
 // A step can be interrupted at any point and is started again by the next call.
 // When only drydock stopped, the start job went on in the machine, and starting
@@ -21,19 +31,16 @@ import (
 // nothing: systemd and the kube-apiserver know how far a step is.
 type step struct {
 	name string
-	unit string
-	// again runs the unit on every call, also when it is active.
-	again bool
+	// run returns when the step completed its work.
+	run func(c *cluster, ctx context.Context) (time.Time, error)
 }
 
 var steps = [...]step{
-	// The unit compares the addresses with those of a cluster that is there. It
-	// runs on every call because a call can come with other addresses.
-	{name: "addresses", unit: "cluster-addresses.service", again: true},
-	{name: "kubeadm", unit: "kubeadm-init.service"},
-	{name: "cni", unit: "cilium-install.service"},
-	{name: "gateway-api", unit: "gateway-api-install.service"},
-	{name: "istio", unit: "istio-install.service"},
+	{"addresses", (*cluster).setAddresses},
+	{"kubeadm", startUnit("kubeadm-init.service")},
+	{"cni", startUnit("cilium-install.service")},
+	{"gateway-api", startUnit("gateway-api-install.service")},
+	{"istio", startUnit("istio-install.service")},
 }
 
 const (
@@ -42,50 +49,58 @@ const (
 	machineTimeout = 2 * time.Minute
 )
 
-// stepResult is when the unit of a step finished its work.
-type stepResult struct {
-	name        string
-	completedAt time.Time
-}
-
-// setUpCluster gives the machine the cluster's addresses, runs every step in
-// order and returns their results. The first error ends it and names its step.
-// begin is called with the name of each step before it starts.
-func setUpCluster(
-	ctx context.Context,
-	machine *Machine,
-	addresses clusterAddresses,
-	begin func(name string),
-) ([]stepResult, error) {
-	results := make([]stepResult, 0, len(steps))
-	for index, step := range steps {
-		begin(step.name)
-		if index == 0 {
-			if err := prepareMachine(ctx, machine, addresses); err != nil {
-				return nil, fmt.Errorf("%s: %w", step.name, err)
-			}
-		}
-		start := machine.StartUnit
-		if step.again {
-			start = machine.RestartUnit
-		}
-		completedAt, err := start(ctx, step.unit)
+// setUp runs every step in order and reports each one when it starts, completes or
+// fails. The first error ends it and names its step.
+func (c *cluster) setUp(ctx context.Context, report func(*pb.BootstrapStep)) error {
+	for _, step := range steps {
+		report(&pb.BootstrapStep{Name: step.name, State: pb.BootstrapState_BOOTSTRAP_STATE_IN_PROGRESS})
+		completedAt, err := step.run(c, ctx)
+		report(stepEnd(step.name, completedAt, err))
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", step.name, err)
+			return fmt.Errorf("%s: %w", step.name, err)
 		}
-		slog.Info("cluster setup step done", "step", step.name, "unit", step.unit, "completed_at", completedAt)
-		results = append(results, stepResult{name: step.name, completedAt: completedAt})
 	}
-	return results, nil
+	return nil
 }
 
-// prepareMachine waits for the machine and gives its units the addresses. They
-// are gone when the machine stops, so every call gives them again.
-func prepareMachine(ctx context.Context, machine *Machine, addresses clusterAddresses) error {
-	if err := waitForMachine(ctx, machine); err != nil {
-		return err
+// stepEnd returns the state of a step that completed or failed, and logs it.
+func stepEnd(name string, completedAt time.Time, err error) *pb.BootstrapStep {
+	if err != nil {
+		slog.Error("cluster setup step failed", "step", name, "error", err)
+		return &pb.BootstrapStep{
+			Name:  name,
+			State: pb.BootstrapState_BOOTSTRAP_STATE_FAILED,
+			Error: err.Error(),
+		}
 	}
-	return machine.setEnvironment(ctx, addresses.environment()...)
+	slog.Info("cluster setup step done", "step", name, "completed_at", completedAt)
+	return &pb.BootstrapStep{
+		Name:        name,
+		State:       pb.BootstrapState_BOOTSTRAP_STATE_COMPLETE,
+		CompletedAt: timestamppb.New(completedAt),
+	}
+}
+
+func startUnit(unit string) func(*cluster, context.Context) (time.Time, error) {
+	return func(c *cluster, ctx context.Context) (time.Time, error) {
+		return c.machine.StartUnit(ctx, unit)
+	}
+}
+
+// setAddresses waits for the machine, gives its units their environment and sets the
+// address of the node. The environment is gone when the machine stops, so every
+// call gives it again.
+//
+// The unit compares the addresses with those of a cluster that is there. It runs on
+// every call because a call can come with other ones.
+func (c *cluster) setAddresses(ctx context.Context) (time.Time, error) {
+	if err := waitForMachine(ctx, c.machine); err != nil {
+		return time.Time{}, err
+	}
+	if err := c.machine.setEnvironment(ctx, c.addresses.environment()...); err != nil {
+		return time.Time{}, err
+	}
+	return c.machine.RestartUnit(ctx, "cluster-addresses.service")
 }
 
 // waitForMachine waits until the systemd of the machine takes calls.

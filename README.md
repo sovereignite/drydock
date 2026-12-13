@@ -44,7 +44,11 @@ unit it starts. They are gone when the machine stops, and the next call gives th
 again. `cluster-addresses.service` runs on every call and fails if a cluster with
 other addresses is there; then nothing is changed.
 
-`GetStatus` returns the state of the last `StartBootstrap` call, from memory.
+## Status
+
+`GetStatus` returns every step with its state, and why it failed, from memory. The
+user's application asks for it on drydock's own TCP port, which `OpenPort` opens
+(`network/` in signal); no other call is answered there.
 
 The only direct dependencies outside the standard library are gRPC, protobuf and the sibling
 [`github.com/sovereignite/signal`](https://github.com/sovereignite/signal) module
@@ -61,7 +65,8 @@ go test ./...
 ## Deploy
 
 drydock runs on the host, with the systemd units
-`os/systemd/sovereignite-drydock.{socket,service}`.
+`os/systemd/sovereignite-drydock.{socket,service}`. It calls admiralty and armory
+on their sockets.
 
 ## License
 

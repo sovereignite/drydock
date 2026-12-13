@@ -37,16 +37,18 @@ type Server struct {
 
 // NewServer returns a server that sets up the cluster in the given machine.
 func NewServer(machine *Machine) *Server {
-	return &Server{
-		machine: machine,
-		current: &pb.BootstrapStatus{
-			State:   pb.BootstrapState_BOOTSTRAP_STATE_NOT_STARTED,
-			Message: "bootstrap has not started",
-		},
+	current := &pb.BootstrapStatus{
+		State:   pb.BootstrapState_BOOTSTRAP_STATE_NOT_STARTED,
+		Message: "bootstrap has not started",
 	}
+	for _, step := range steps {
+		current.Steps = append(current.Steps, notStarted(step.name))
+	}
+	return &Server{machine: machine, current: current}
 }
 
-// GetStatus returns where the last StartBootstrap call of this process is.
+// GetStatus returns where the last StartBootstrap call of this process is, with the
+// state of each step and why it failed.
 func (s *Server) GetStatus(context.Context, *emptypb.Empty) (*pb.BootstrapStatus, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -67,37 +69,50 @@ func (s *Server) StartBootstrap(
 	s.setup.Lock()
 	defer s.setup.Unlock()
 
-	var current string
-	results, err := setUpCluster(ctx, s.machine, divideULA(ula), func(name string) {
-		current = name
-		s.setStatus(pb.BootstrapState_BOOTSTRAP_STATE_IN_PROGRESS, name, "the cluster is being set up")
-	})
-	if err != nil {
-		s.setStatus(pb.BootstrapState_BOOTSTRAP_STATE_FAILED, current, err.Error())
+	cluster := &cluster{machine: s.machine, addresses: divideULA(ula)}
+	if err := cluster.setUp(ctx, s.report); err != nil {
 		return nil, err
 	}
-	s.setStatus(pb.BootstrapState_BOOTSTRAP_STATE_COMPLETE, current, "the cluster is set up")
-
-	response := &pb.StartBootstrapResponse{}
-	for _, result := range results {
-		response.Steps = append(response.Steps, &pb.BootstrapStep{
-			Name:        result.name,
-			CompletedAt: timestamppb.New(result.completedAt),
-		})
-	}
-	return response, nil
-}
-
-// setStatus replaces the status; a returned one is never changed.
-func (s *Server) setStatus(state pb.BootstrapState, step, message string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.current = &pb.BootstrapStatus{
-		State:       state,
-		CurrentStep: step,
-		Message:     message,
+	return &pb.StartBootstrapResponse{Steps: s.current.GetSteps()}, nil
+}
+
+// report replaces the status with one that has the new state of a step; a returned
+// status is never changed. A step that completed in an earlier call stays complete
+// until it runs again, because what it set up is still there.
+func (s *Server) report(reported *pb.BootstrapStep) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current := &pb.BootstrapStatus{
+		State:       pb.BootstrapState_BOOTSTRAP_STATE_COMPLETE,
+		CurrentStep: reported.GetName(),
+		Message:     "the cluster is set up",
 		UpdatedAt:   timestamppb.New(time.Now()),
 	}
+	for _, step := range s.current.GetSteps() {
+		switch {
+		case step.GetName() == reported.GetName():
+			step = reported
+		case step.GetState() == pb.BootstrapState_BOOTSTRAP_STATE_FAILED:
+			// In the call before this one.
+			step = notStarted(step.GetName())
+		}
+		if step.GetState() != pb.BootstrapState_BOOTSTRAP_STATE_COMPLETE {
+			current.State = pb.BootstrapState_BOOTSTRAP_STATE_IN_PROGRESS
+			current.Message = "the cluster is being set up"
+		}
+		current.Steps = append(current.Steps, step)
+	}
+	if reported.GetState() == pb.BootstrapState_BOOTSTRAP_STATE_FAILED {
+		current.State = reported.GetState()
+		current.Message = reported.GetName() + ": " + reported.GetError()
+	}
+	s.current = current
+}
+
+func notStarted(name string) *pb.BootstrapStep {
+	return &pb.BootstrapStep{Name: name, State: pb.BootstrapState_BOOTSTRAP_STATE_NOT_STARTED}
 }
 
 // RegisterGrpcServer registers the Bootstrap service on the supplied gRPC
