@@ -56,7 +56,13 @@ other addresses is there; then nothing is changed.
 certificate request to its standard output. drydock has admiralty sign it
 (`IssueMeshCA`) and sends the certificates back on the program's standard input.
 The program stores both in the Secret `istio-system/cacerts`, from which istiod
-reads them. The key is nowhere else.
+reads them.
+
+Before it asks, the program writes the key into the Secret
+`istio-system/mesh-ca-key`, and it deletes that Secret once `cacerts` is written. A
+run that failed in between is followed by one with the same key, and admiralty
+returns the certificate it has for that key without a new signature. The key is
+nowhere but in these two Secrets.
 
 Every `StartBootstrap` call runs it. It makes a new key and asks for a new
 certificate when two thirds of the life of the old one have passed, and otherwise

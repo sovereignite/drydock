@@ -102,11 +102,12 @@ func (ca *testCA) sign(t *testing.T, request []byte) [][]byte {
 	return [][]byte{mesh.Raw, ca.certificate.Raw}
 }
 
-// meshCluster is the kube-apiserver with the one Secret, and the signer.
+// meshCluster is the kube-apiserver with the Secrets of the mesh CA, and the signer.
 type meshCluster struct {
-	secret map[string][]byte
-	err    error
-	// writeError is the error when the Secret is written.
+	// secret is cacerts, and key is mesh-ca-key.
+	secret, key map[string][]byte
+	err         error
+	// writeError is the error when cacerts is written.
 	writeError error
 
 	arguments []string
@@ -118,14 +119,17 @@ func (c *meshCluster) kubectl(_ context.Context, input []byte, arguments ...stri
 	if c.err != nil {
 		return nil, c.err
 	}
+	secrets := map[string]*map[string][]byte{"cacerts": &c.secret, "mesh-ca-key": &c.key}
 	if slices.Contains(arguments, "get") {
-		if c.secret == nil {
+		secret := *secrets[arguments[3]]
+		if secret == nil {
 			return nil, nil
 		}
-		return json.Marshal(map[string]any{"data": c.secret})
+		return json.Marshal(map[string]any{"data": secret})
 	}
-	if c.writeError != nil {
-		return nil, c.writeError
+	if slices.Contains(arguments, "delete") {
+		*secrets[arguments[3]] = nil
+		return nil, nil
 	}
 	var list struct {
 		Items []struct {
@@ -138,11 +142,14 @@ func (c *meshCluster) kubectl(_ context.Context, input []byte, arguments ...stri
 		return nil, err
 	}
 	if len(list.Items) != 2 || list.Items[0].Kind != "Namespace" || list.Items[0].Metadata.Name != "istio-system" ||
-		list.Items[1].Kind != "Secret" || list.Items[1].Metadata.Name != "cacerts" ||
+		list.Items[1].Kind != "Secret" || secrets[list.Items[1].Metadata.Name] == nil ||
 		list.Items[1].Metadata.Namespace != "istio-system" {
 		return nil, errors.New("unexpected manifest")
 	}
-	c.secret = list.Items[1].Data
+	if list.Items[1].Metadata.Name == "cacerts" && c.writeError != nil {
+		return nil, c.writeError
+	}
+	*secrets[list.Items[1].Metadata.Name] = list.Items[1].Data
 	return nil, nil
 }
 
@@ -264,7 +271,10 @@ func TestMakeMeshCA(t *testing.T) {
 
 	want := []string{
 		"--namespace=istio-system get secret cacerts --ignore-not-found --output=json",
+		"--namespace=istio-system get secret mesh-ca-key --ignore-not-found --output=json",
 		"apply --server-side --force-conflicts --field-manager=sovereignite-drydock --filename=-",
+		"apply --server-side --force-conflicts --field-manager=sovereignite-drydock --filename=-",
+		"--namespace=istio-system delete secret mesh-ca-key --ignore-not-found",
 	}
 	if !reflect.DeepEqual(cluster.arguments, want) {
 		t.Errorf("kubectl was called with %q, want %q", cluster.arguments, want)
@@ -274,6 +284,37 @@ func TestMakeMeshCA(t *testing.T) {
 	}
 	if !bytes.Equal(cluster.secret["root-cert.pem"], encodeCertificate(ca.certificate.Raw)) {
 		t.Errorf("root-cert.pem = %s", cluster.secret["root-cert.pem"])
+	}
+}
+
+// admiralty signs a key only once, so the run after a failed one asks for the same key.
+func TestMakeMeshCAAsksAgainWithTheSameKey(t *testing.T) {
+	t.Parallel()
+
+	ca := newDeviceCA(t)
+	cluster := &meshCluster{writeError: errors.New("connection refused")}
+	err := cluster.makeMeshCA(t, func(request []byte) ([]byte, error) {
+		return slices.Concat(encodeCertificate(ca.sign(t, request)[0]), encodeCertificate(ca.certificate.Raw)), nil
+	})
+	if !errors.Is(err, cluster.writeError) {
+		t.Fatalf("makeMeshCA() = %v, want %v", err, cluster.writeError)
+	}
+	cluster.writeError = nil
+	cluster.signedBy(t, ca)
+
+	var keys [][]byte
+	for _, request := range cluster.requests {
+		parsed, err := x509.ParseCertificateRequest(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys = append(keys, parsed.RawSubjectPublicKeyInfo)
+	}
+	if len(keys) != 2 || !bytes.Equal(keys[0], keys[1]) {
+		t.Errorf("the requests are for the keys %x, want the same one twice", keys)
+	}
+	if cluster.key != nil {
+		t.Error("the Secret mesh-ca-key is still there")
 	}
 }
 

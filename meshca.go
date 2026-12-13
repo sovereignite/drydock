@@ -36,6 +36,12 @@ const (
 	meshCARoots = "root-cert.pem"
 )
 
+// meshCAKeySecret has the key of a new mesh CA, as meshCAKey, from before its
+// certificate is asked for until the CA is in meshCASecret. admiralty returns the
+// certificate that it has for a key, so a setup that failed in between needs no
+// second signature.
+const meshCAKeySecret = "mesh-ca-key"
+
 const (
 	certificateBlock        = "CERTIFICATE"
 	certificateRequestBlock = "CERTIFICATE REQUEST"
@@ -54,17 +60,17 @@ type kubectl func(ctx context.Context, input []byte, arguments ...string) ([]byt
 
 // MakeMeshCA makes the CA of the cluster's mesh, and a new one when two thirds of
 // its life have passed. It runs in the Kubernetes machine. There it makes the
-// private key, and the key goes nowhere but into the Secret of istiod.
+// private key, and the key never leaves the cluster's Secrets.
 //
 // It writes the certificate request to requests, as one PEM block, and reads the
 // certificates from answer until its end. If no new CA is due it writes nothing.
-// Without an answer it changes nothing.
+// Without an answer it keeps the key for the next run and changes nothing else.
 func MakeMeshCA(ctx context.Context, requests io.Writer, answer io.Reader) error {
 	return makeMeshCA(ctx, runKubectl, requests, answer)
 }
 
 func makeMeshCA(ctx context.Context, run kubectl, requests io.Writer, answer io.Reader) error {
-	current, err := readMeshCA(ctx, run)
+	current, err := readSecret(ctx, run, meshCASecret)
 	if err != nil {
 		return err
 	}
@@ -75,8 +81,7 @@ func makeMeshCA(ctx context.Context, run kubectl, requests io.Writer, answer io.
 		}
 		request.Headers = map[string]string{renewalHeader: "yes"}
 	}
-	// P-384 is the strongest curve istiod can sign with.
-	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	key, err := newMeshCAKey(ctx, run)
 	if err != nil {
 		return err
 	}
@@ -95,17 +100,44 @@ func makeMeshCA(ctx context.Context, run kubectl, requests io.Writer, answer io.
 	if err != nil {
 		return err
 	}
-	return writeMeshCA(ctx, run, secret)
+	if err := writeSecret(ctx, run, meshCASecret, secret); err != nil {
+		return err
+	}
+	return deleteSecret(ctx, run, meshCAKeySecret)
 }
 
-// readMeshCA returns the content of the Secret, nothing if there is none.
-func readMeshCA(ctx context.Context, run kubectl) (map[string][]byte, error) {
+// newMeshCAKey returns the key that an earlier run kept, or makes one and keeps it.
+func newMeshCAKey(ctx context.Context, run kubectl) (*ecdsa.PrivateKey, error) {
+	kept, err := readSecret(ctx, run, meshCAKeySecret)
+	if err != nil {
+		return nil, err
+	}
+	if block, _ := pem.Decode(kept[meshCAKey]); block != nil {
+		parsed, _ := x509.ParsePKCS8PrivateKey(block.Bytes)
+		if key, ok := parsed.(*ecdsa.PrivateKey); ok {
+			return key, nil
+		}
+	}
+	// P-384 is the strongest curve istiod can sign with.
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	encoded, err := encodeKey(key)
+	if err != nil {
+		return nil, err
+	}
+	return key, writeSecret(ctx, run, meshCAKeySecret, map[string][]byte{meshCAKey: encoded})
+}
+
+// readSecret returns the content of a Secret, nothing if there is none.
+func readSecret(ctx context.Context, run kubectl, name string) (map[string][]byte, error) {
 	output, err := run(
 		ctx, nil,
-		"--namespace="+meshCANamespace, "get", "secret", meshCASecret, "--ignore-not-found", "--output=json",
+		"--namespace="+meshCANamespace, "get", "secret", name, "--ignore-not-found", "--output=json",
 	)
 	if err != nil {
-		return nil, fmt.Errorf("read the Secret %s: %w", meshCASecret, err)
+		return nil, fmt.Errorf("read the Secret %s: %w", name, err)
 	}
 	if len(bytes.TrimSpace(output)) == 0 {
 		return nil, nil
@@ -114,14 +146,14 @@ func readMeshCA(ctx context.Context, run kubectl) (map[string][]byte, error) {
 		Data map[string][]byte `json:"data"`
 	}
 	if err := json.Unmarshal(output, &secret); err != nil {
-		return nil, fmt.Errorf("read the Secret %s: %w", meshCASecret, err)
+		return nil, fmt.Errorf("read the Secret %s: %w", name, err)
 	}
 	return secret.Data, nil
 }
 
-// writeMeshCA creates or replaces the Secret, and creates its namespace. A
+// writeSecret creates or replaces a Secret, and creates its namespace. A
 // server-side apply leaves no copy of the key in an annotation.
-func writeMeshCA(ctx context.Context, run kubectl, data map[string][]byte) error {
+func writeSecret(ctx context.Context, run kubectl, name string, data map[string][]byte) error {
 	type object = map[string]any
 	manifest, err := json.Marshal(object{
 		"apiVersion": "v1",
@@ -131,7 +163,7 @@ func writeMeshCA(ctx context.Context, run kubectl, data map[string][]byte) error
 			{
 				"apiVersion": "v1",
 				"kind":       "Secret",
-				"metadata":   object{"name": meshCASecret, "namespace": meshCANamespace},
+				"metadata":   object{"name": name, "namespace": meshCANamespace},
 				"data":       data,
 			},
 		},
@@ -143,7 +175,17 @@ func writeMeshCA(ctx context.Context, run kubectl, data map[string][]byte) error
 		ctx, manifest,
 		"apply", "--server-side", "--force-conflicts", "--field-manager=sovereignite-drydock", "--filename=-",
 	); err != nil {
-		return fmt.Errorf("write the Secret %s: %w", meshCASecret, err)
+		return fmt.Errorf("write the Secret %s: %w", name, err)
+	}
+	return nil
+}
+
+func deleteSecret(ctx context.Context, run kubectl, name string) error {
+	if _, err := run(
+		ctx, nil,
+		"--namespace="+meshCANamespace, "delete", "secret", name, "--ignore-not-found",
+	); err != nil {
+		return fmt.Errorf("delete the Secret %s: %w", name, err)
 	}
 	return nil
 }
@@ -203,13 +245,13 @@ func newMeshCA(key *ecdsa.PrivateKey, answer, oldRoots []byte, now time.Time) (m
 			roots = append(roots, root)
 		}
 	}
-	encodedKey, err := x509.MarshalPKCS8PrivateKey(key)
+	encodedKey, err := encodeKey(key)
 	if err != nil {
 		return nil, err
 	}
 	return map[string][]byte{
 		meshCACertificate: encodeCertificates(chain[:1]),
-		meshCAKey:         pem.EncodeToMemory(&pem.Block{Type: privateKeyBlock, Bytes: encodedKey}),
+		meshCAKey:         encodedKey,
 		meshCAChain:       encodeCertificates(chain[:last]),
 		meshCARoots:       encodeCertificates(roots),
 	}, nil
@@ -263,6 +305,14 @@ func encodeCertificates(certificates []*x509.Certificate) []byte {
 		encoded = append(encoded, encodeCertificate(certificate.Raw)...)
 	}
 	return encoded
+}
+
+func encodeKey(key *ecdsa.PrivateKey) ([]byte, error) {
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return nil, err
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: privateKeyBlock, Bytes: der}), nil
 }
 
 func encodeCertificate(der []byte) []byte {
