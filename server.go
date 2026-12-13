@@ -8,7 +8,6 @@ package drydock
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/netip"
 	"sync"
@@ -54,8 +53,9 @@ func (s *Server) GetStatus(context.Context, *emptypb.Empty) (*pb.BootstrapStatus
 	return s.current, nil
 }
 
-// StartBootstrap sets up the cluster, or brings back the one that is there,
-// and returns the result of each step. The error names the step that failed.
+// StartBootstrap sets up the cluster, finishes one whose setup was interrupted
+// or brings back one that is complete, and returns the result of each step. The
+// error names the step that failed.
 func (s *Server) StartBootstrap(
 	ctx context.Context,
 	request *pb.StartBootstrapRequest,
@@ -74,9 +74,6 @@ func (s *Server) StartBootstrap(
 	})
 	if err != nil {
 		s.setStatus(pb.BootstrapState_BOOTSTRAP_STATE_FAILED, current, err.Error())
-		if errors.Is(err, errForeignAddresses) {
-			return nil, status.Error(codes.FailedPrecondition, err.Error())
-		}
 		return nil, err
 	}
 	s.setStatus(pb.BootstrapState_BOOTSTRAP_STATE_COMPLETE, current, "the cluster is set up")

@@ -34,8 +34,7 @@ func checkStatus(t *testing.T, server *Server, state pb.BootstrapState, step, me
 func TestStartBootstrapReturnsEachStepOnEveryCall(t *testing.T) {
 	t.Parallel()
 
-	cluster := &fakeCluster{addresses: ownAddresses}
-	server := NewServer(cluster.machine())
+	server := NewServer(newFakeMachine().machine())
 	checkStatus(t, server, pb.BootstrapState_BOOTSTRAP_STATE_NOT_STARTED, "", "not started")
 	for range 2 {
 		response, err := server.StartBootstrap(t.Context(), &pb.StartBootstrapRequest{Ula: testULA})
@@ -46,27 +45,26 @@ func TestStartBootstrapReturnsEachStepOnEveryCall(t *testing.T) {
 			t.Fatalf("steps = %v", response.GetSteps())
 		}
 		for index, result := range response.GetSteps() {
-			if result.GetName() != steps[index].name || result.GetCompletedAt().GetSeconds() < 1797000000 {
+			if result.GetName() != steps[index].name || result.GetCompletedAt().AsTime().Unix() <= 0 {
 				t.Errorf("step %d = %v, want %q", index, result, steps[index].name)
 			}
 		}
-		checkStatus(t, server, pb.BootstrapState_BOOTSTRAP_STATE_COMPLETE, addressCheck, "is set up")
-		cluster.exists = true
+		checkStatus(t, server, pb.BootstrapState_BOOTSTRAP_STATE_COMPLETE, "istio", "is set up")
 	}
 }
 
 func TestGetStatusFollowsStartBootstrap(t *testing.T) {
 	t.Parallel()
 
-	cluster := &fakeCluster{addresses: ownAddresses}
-	machine := cluster.machine()
+	fake := newFakeMachine()
+	machine := fake.machine()
 	server := NewServer(machine)
 	machine.run = func(ctx context.Context, program string, arguments ...string) (string, error) {
 		if arguments[len(arguments)-1] == cniUnit && arguments[1] == "start" {
 			checkStatus(t, server, pb.BootstrapState_BOOTSTRAP_STATE_IN_PROGRESS, "cni", "being set up")
 			return "", errors.New("no network")
 		}
-		return cluster.run(ctx, program, arguments...)
+		return fake.run(ctx, program, arguments...)
 	}
 	_, err := server.StartBootstrap(t.Context(), &pb.StartBootstrapRequest{Ula: testULA})
 	if err == nil || !strings.HasPrefix(err.Error(), "cni: ") || !strings.Contains(err.Error(), "no network") {
@@ -75,30 +73,19 @@ func TestGetStatusFollowsStartBootstrap(t *testing.T) {
 	checkStatus(t, server, pb.BootstrapState_BOOTSTRAP_STATE_FAILED, "cni", "no network")
 }
 
-func TestStartBootstrapDoesNotReportAClusterWithForeignAddresses(t *testing.T) {
-	t.Parallel()
-
-	server := NewServer((&fakeCluster{addresses: fixedAddresses}).machine())
-	response, err := server.StartBootstrap(t.Context(), &pb.StartBootstrapRequest{Ula: testULA})
-	if status.Code(err) != codes.FailedPrecondition || response != nil {
-		t.Fatalf("StartBootstrap() = %v, %v, want FailedPrecondition", response, err)
-	}
-	checkStatus(t, server, pb.BootstrapState_BOOTSTRAP_STATE_FAILED, addressCheck, "fdee:7e57::1")
-}
-
 func TestStartBootstrapNeedsAULA(t *testing.T) {
 	t.Parallel()
 
-	cluster := &fakeCluster{}
-	server := NewServer(cluster.machine())
+	machine := newFakeMachine()
+	server := NewServer(machine.machine())
 	for _, ula := range []string{"", "fd00::1", "fd00::/56", "fd00::1/48", "fc00::/48", "2001:db8::/48", "253.0.0.0/8"} {
 		_, err := server.StartBootstrap(t.Context(), &pb.StartBootstrapRequest{Ula: ula})
 		if status.Code(err) != codes.InvalidArgument {
 			t.Errorf("StartBootstrap(%q) = %v, want InvalidArgument", ula, err)
 		}
 	}
-	if len(cluster.started) != 0 {
-		t.Errorf("started %q without a ULA", cluster.started)
+	if len(machine.started) != 0 {
+		t.Errorf("started %q without a ULA", machine.started)
 	}
 	checkStatus(t, server, pb.BootstrapState_BOOTSTRAP_STATE_NOT_STARTED, "", "not started")
 }

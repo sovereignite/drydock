@@ -16,13 +16,21 @@ each one finished. The first error ends it and names its step.
 | `gateway-api` | `gateway-api-install.service` |
 | `istio` | `istio-install.service` |
 
-It runs at every boot. Before the first step drydock starts the kubelet; if the
-kubelet runs, there is a cluster, and drydock waits for its kube-apiserver.
-`kubeadm-init.service` runs `kubeadm init` only when no kube-apiserver answers.
+It runs at every boot, and a call after an interruption finishes the job:
 
-After the last step drydock asks the cluster for its node, pod and Service
-addresses and returns an error unless they are in the machine's ULA. What is
-missing for that is written at `checkAddresses` in `cluster.go`.
+- When only drydock stopped, the unit went on in the machine. Starting it again
+  joins its start job or finds it done.
+- When the machine stopped, drydock starts the kubelet and, while the kubelet
+  keeps running, waits for the kube-apiserver. `kubeadm-init.service` then asks the
+  kube-apiserver whether `kubeadm init` has finished, and runs it if not. The other
+  units apply their manifests again.
+
+drydock keeps no record of its own: systemd and the kube-apiserver know how far
+the setup is.
+
+The ULA is not applied yet: the cluster uses the addresses the operating system
+configures, and drydock logs that. What is missing is written at
+`logULANotApplied` in `cluster.go`.
 
 `GetStatus` returns the state of the last `StartBootstrap` call, from memory.
 

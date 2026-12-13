@@ -56,17 +56,10 @@ func (m *Machine) StartUnit(ctx context.Context, unit string) (time.Time, error)
 		return time.Time{}, m.unitError(ctx, unit, err)
 	}
 	// The exit code does not tell a skipped unit from a started one.
-	output, err := m.systemctl(
-		ctx,
-		"show",
-		"--timestamp=unix",
-		"--property=ActiveState,ActiveEnterTimestamp,ConditionResult,Result",
-		unit,
-	)
+	properties, err := m.state(ctx, unit)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("%s: read its state: %w", unit, err)
+		return time.Time{}, err
 	}
-	properties := parseProperties(output)
 	if state := properties["ActiveState"]; state != "active" {
 		if properties["ConditionResult"] == "no" {
 			return time.Time{}, m.unitError(ctx, unit, ErrConditionNotMet)
@@ -82,6 +75,21 @@ func (m *Machine) StartUnit(ctx context.Context, unit string) (time.Time, error)
 		return time.Time{}, fmt.Errorf("%s: ActiveEnterTimestamp: %w", unit, err)
 	}
 	return activeSince, nil
+}
+
+// state returns the properties systemd has for what a unit does now.
+func (m *Machine) state(ctx context.Context, unit string) (map[string]string, error) {
+	output, err := m.systemctl(
+		ctx,
+		"show",
+		"--timestamp=unix",
+		"--property=ActiveState,ActiveEnterTimestamp,ConditionResult,Result",
+		unit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("%s: read its state: %w", unit, err)
+	}
+	return parseProperties(output), nil
 }
 
 // answers returns nil once the machine's systemd takes calls.
