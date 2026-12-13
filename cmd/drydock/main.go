@@ -2,6 +2,8 @@
 //
 // Copyright (C) 2026 Sovereignite contributors
 
+// Command drydock answers the sovereignite.v1.Bootstrap calls on the socket
+// systemd passes to it (sovereignite-drydock.socket).
 package main
 
 import (
@@ -10,75 +12,40 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log"
-	"net"
+	"log/slog"
 	"net/netip"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 
 	"github.com/sovereignite/drydock"
-	"google.golang.org/grpc"
+	"github.com/sovereignite/signal/socket"
 )
 
 func main() {
-	ctx, stop := signal.NotifyContext(
-		context.Background(),
-		os.Interrupt,
-		syscall.SIGTERM,
-	)
-	defer stop()
-	if err := run(ctx, os.Args[1:]); err != nil &&
-		!errors.Is(err, context.Canceled) {
-		log.Fatal(err)
+	if err := run(os.Args[1:]); err != nil {
+		slog.Error("bootstrap service stopped", "error", err)
+		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, args []string) error {
-	if len(args) != 0 {
-		return fmt.Errorf(
-			"sovereignite-bootstrap accepts no command-line operations; got %d arguments",
-			len(args),
-		)
+func run(arguments []string) error {
+	if len(arguments) != 0 {
+		return fmt.Errorf("unexpected arguments: %v", arguments)
 	}
-
-	coordinator, err := newStubCoordinator()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	server, err := drydock.NewServer(newStubCoordinator)
 	if err != nil {
-		return fmt.Errorf("create bootstrap coordinator: %w", err)
-	}
-
-	server, err := drydock.NewServer(coordinator)
-	if err != nil {
-		return fmt.Errorf("create bootstrap server: %w", err)
-	}
-
-	grpcServer := grpc.NewServer()
-	server.RegisterGrpcServer(grpcServer)
-
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return fmt.Errorf("create gRPC listener: %w", err)
-	}
-
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- grpcServer.Serve(listener)
-	}()
-
-	log.Printf("bootstrap gRPC server listening on %s", listener.Addr().String())
-
-	select {
-	case <-ctx.Done():
-		grpcServer.GracefulStop()
-		return <-errCh
-	case err := <-errCh:
 		return err
 	}
+	return socket.Serve(ctx, server.RegisterGrpcServer)
 }
 
-func newStubCoordinator() (*drydock.Coordinator, error) {
+func newStubCoordinator(ula netip.Prefix) (*drydock.Coordinator, error) {
 	config := stubConfiguration()
-	store := &memoryJournalStore{}
+	config.ULA = ula
 	deps := drydock.Dependencies{
 		CA:         &stubCASigner{},
 		Kubernetes: &stubKubernetesInstaller{},
@@ -88,7 +55,7 @@ func newStubCoordinator() (*drydock.Coordinator, error) {
 		Dex:        &stubDexInstaller{},
 		Prepared:   &stubPreparedPublisher{},
 	}
-	return drydock.NewCoordinator(config, store, deps)
+	return drydock.NewCoordinator(config, &memoryJournalStore{}, deps)
 }
 
 var errStubDependencyUnavailable = errors.New(
@@ -96,10 +63,13 @@ var errStubDependencyUnavailable = errors.New(
 )
 
 type memoryJournalStore struct {
+	mu      sync.Mutex
 	journal drydock.Journal
 }
 
 func (m *memoryJournalStore) Load() (drydock.Journal, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return m.journal, nil
 }
 
@@ -107,6 +77,8 @@ func (m *memoryJournalStore) Save(
 	_ uint64,
 	journal drydock.Journal,
 ) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.journal = journal
 	return nil
 }
@@ -441,7 +413,6 @@ func stubConfiguration() drydock.Configuration {
 			SPIRE:      "v1.14.1",
 			Dex:        "v2.45.1",
 		},
-		ULA:                   netip.MustParsePrefix("fd18:4f1c:14d::/48"),
 		TPMDeviceKeyReference: tpmReference,
 		Artifacts: drydock.Artifacts{
 			CARequest: stubArtifact(

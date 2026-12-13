@@ -5,40 +5,40 @@
 package main
 
 import (
-	"context"
+	"errors"
+	"net/netip"
+	"strings"
 	"testing"
-	"time"
+
+	"github.com/sovereignite/drydock"
+	"github.com/sovereignite/signal/socket"
+	pb "github.com/sovereignite/signal/v1"
 )
 
-func TestRunRejectsExtraArguments(t *testing.T) {
-	t.Parallel()
-
-	err := run(context.Background(), []string{"status"})
-	if err == nil {
-		t.Fatal("run() accepted extra arguments")
+func TestRunNeedsItsSocket(t *testing.T) {
+	if err := run(nil); !errors.Is(err, socket.ErrNotActivated) {
+		t.Fatalf("run() = %v, want ErrNotActivated", err)
 	}
 }
 
-func TestRunServesUntilContextCancellation(t *testing.T) {
-	t.Parallel()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	err := run(ctx, nil)
-	if err != nil {
-		t.Fatalf("run() error = %v", err)
+func TestRunRejectsArguments(t *testing.T) {
+	if err := run([]string{"status"}); err == nil || errors.Is(err, socket.ErrNotActivated) {
+		t.Fatalf("run(status) = %v", err)
 	}
 }
 
-func TestStubCoordinatorCreation(t *testing.T) {
-	t.Parallel()
-
-	coordinator, err := newStubCoordinator()
+func TestStartBootstrapNamesTheStepThatFailed(t *testing.T) {
+	server, err := drydock.NewServer(newStubCoordinator)
 	if err != nil {
-		t.Fatalf("newStubCoordinator() error = %v", err)
+		t.Fatal(err)
 	}
-	if coordinator == nil {
-		t.Fatal("newStubCoordinator() returned nil coordinator")
+	_, err = server.StartBootstrap(
+		t.Context(),
+		&pb.StartBootstrapRequest{Ula: netip.MustParsePrefix("fd18:4f1c:14d::/48").String()},
+	)
+	if err == nil ||
+		!strings.Contains(err.Error(), string(drydock.StepTPMKeyManagerCASigning)) ||
+		!strings.Contains(err.Error(), errStubDependencyUnavailable.Error()) {
+		t.Fatalf("StartBootstrap() = %v", err)
 	}
 }

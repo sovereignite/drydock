@@ -314,6 +314,15 @@ func (c *Coordinator) GetStatus(ctx context.Context) (Status, error) {
 	return status, nil
 }
 
+// CompletedSteps returns the verified result of every finished step in order.
+func (c *Coordinator) CompletedSteps() ([]StepRecord, error) {
+	journal, err := c.store.Load()
+	if err != nil {
+		return nil, fmt.Errorf("load bootstrap steps: %w", err)
+	}
+	return cloneJournal(journal).Steps, nil
+}
+
 func (c *Coordinator) initializeJournal(ctx context.Context) (Journal, error) {
 	if err := ctx.Err(); err != nil {
 		return Journal{}, err

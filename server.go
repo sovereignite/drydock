@@ -7,9 +7,13 @@ package drydock
 import (
 	"context"
 	"errors"
+	"net/netip"
+	"sync"
 
 	pb "github.com/sovereignite/signal/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -17,15 +21,21 @@ import (
 // Server exposes only the two operations on the committed Bootstrap service.
 type Server struct {
 	pb.UnimplementedBootstrapServer
+
+	open func(ula netip.Prefix) (*Coordinator, error)
+
+	mu          sync.Mutex
+	ula         netip.Prefix
 	coordinator *Coordinator
 }
 
-// NewServer binds the Bootstrap domain service.
-func NewServer(coordinator *Coordinator) (*Server, error) {
-	if coordinator == nil {
+// NewServer returns a server that opens the coordinator for the ULA in the
+// first StartBootstrap call.
+func NewServer(open func(ula netip.Prefix) (*Coordinator, error)) (*Server, error) {
+	if open == nil {
 		return nil, errors.New("bootstrap coordinator is required")
 	}
-	return &Server{coordinator: coordinator}, nil
+	return &Server{open: open}, nil
 }
 
 // GetStatus implements the committed Bootstrap.GetStatus domain operation.
@@ -33,34 +43,78 @@ func (s *Server) GetStatus(
 	ctx context.Context,
 	_ *emptypb.Empty,
 ) (*pb.BootstrapStatus, error) {
-	if s == nil || s.coordinator == nil {
+	if s == nil {
 		return nil, errors.New("bootstrap server is not configured")
 	}
-	status, err := s.coordinator.GetStatus(ctx)
+	s.mu.Lock()
+	coordinator := s.coordinator
+	s.mu.Unlock()
+	if coordinator == nil {
+		return &pb.BootstrapStatus{
+			State:   pb.BootstrapState_BOOTSTRAP_STATE_NOT_STARTED,
+			Message: "bootstrap has not started",
+		}, nil
+	}
+	current, err := coordinator.GetStatus(ctx)
 	if err != nil {
 		return nil, err
 	}
 	return &pb.BootstrapStatus{
-		State:       domainStateToProto(status.State),
-		CurrentStep: string(status.CurrentStep),
-		Message:     status.Message,
-		UpdatedAt:   timestamppb.New(status.UpdatedAt),
+		State:       domainStateToProto(current.State),
+		CurrentStep: string(current.CurrentStep),
+		Message:     current.Message,
+		UpdatedAt:   timestamppb.New(current.UpdatedAt),
 	}, nil
 }
 
-// StartBootstrap implements the committed parameterless
-// Bootstrap.StartBootstrap domain operation.
+// StartBootstrap implements the committed Bootstrap.StartBootstrap domain
+// operation and returns the result of each step.
 func (s *Server) StartBootstrap(
 	ctx context.Context,
-	_ *pb.StartBootstrapRequest,
-) (*emptypb.Empty, error) {
-	if s == nil || s.coordinator == nil {
+	request *pb.StartBootstrapRequest,
+) (*pb.StartBootstrapResponse, error) {
+	if s == nil {
 		return nil, errors.New("bootstrap server is not configured")
 	}
-	if err := s.coordinator.StartBootstrap(ctx); err != nil {
+	ula, err := netip.ParsePrefix(request.GetUla())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	coordinator, err := s.coordinatorFor(ula)
+	if err != nil {
 		return nil, err
 	}
-	return &emptypb.Empty{}, nil
+	if err := coordinator.StartBootstrap(ctx); err != nil {
+		return nil, err
+	}
+	steps, err := coordinator.CompletedSteps()
+	if err != nil {
+		return nil, err
+	}
+	response := &pb.StartBootstrapResponse{}
+	for _, step := range steps {
+		response.Steps = append(response.Steps, &pb.BootstrapStep{
+			Name:        string(step.Step),
+			CompletedAt: timestamppb.New(step.CompletedAt),
+		})
+	}
+	return response, nil
+}
+
+func (s *Server) coordinatorFor(ula netip.Prefix) (*Coordinator, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.coordinator == nil {
+		coordinator, err := s.open(ula)
+		if err != nil {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
+		s.coordinator, s.ula = coordinator, ula
+	}
+	if s.ula != ula {
+		return nil, status.Errorf(codes.FailedPrecondition, "the cluster is being set up with %s", s.ula)
+	}
+	return s.coordinator, nil
 }
 
 // RegisterGrpcServer registers the Bootstrap service on the supplied gRPC
