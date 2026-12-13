@@ -68,7 +68,7 @@ func (s *Server) StartBootstrap(
 	defer s.setup.Unlock()
 
 	var current string
-	results, err := setUpCluster(ctx, s.machine, ula, func(name string) {
+	results, err := setUpCluster(ctx, s.machine, divideULA(ula), func(name string) {
 		current = name
 		s.setStatus(pb.BootstrapState_BOOTSTRAP_STATE_IN_PROGRESS, name, "the cluster is being set up")
 	})

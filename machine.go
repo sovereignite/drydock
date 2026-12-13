@@ -51,7 +51,17 @@ func NewMachine(name string) *Machine {
 // ends before the start job, StartUnit returns and the job goes on in the
 // machine.
 func (m *Machine) StartUnit(ctx context.Context, unit string) (time.Time, error) {
-	if _, err := m.systemctl(ctx, "start", unit); err != nil {
+	return m.runUnit(ctx, "start", unit)
+}
+
+// RestartUnit is StartUnit for a unit that has to run again when it is active
+// already.
+func (m *Machine) RestartUnit(ctx context.Context, unit string) (time.Time, error) {
+	return m.runUnit(ctx, "restart", unit)
+}
+
+func (m *Machine) runUnit(ctx context.Context, verb, unit string) (time.Time, error) {
+	if _, err := m.systemctl(ctx, verb, unit); err != nil {
 		return time.Time{}, m.unitError(ctx, unit, err)
 	}
 	// The exit code does not tell a skipped unit from a started one.
@@ -95,6 +105,15 @@ func (m *Machine) state(ctx context.Context, unit string) (map[string]string, er
 func (m *Machine) answers(ctx context.Context) error {
 	_, err := m.systemctl(ctx, "show", "--property=Version")
 	return err
+}
+
+// setEnvironment sets variables that the machine's systemd passes to every unit
+// it starts from then on. It forgets them when the machine stops.
+func (m *Machine) setEnvironment(ctx context.Context, variables ...string) error {
+	if _, err := m.systemctl(ctx, append([]string{"set-environment"}, variables...)...); err != nil {
+		return fmt.Errorf("set the environment of the machine's units: %w", err)
+	}
+	return nil
 }
 
 func (m *Machine) systemctl(ctx context.Context, arguments ...string) (string, error) {

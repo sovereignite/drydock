@@ -68,6 +68,37 @@ func TestStartUnitReturnsWhenTheUnitBecameActive(t *testing.T) {
 	}
 }
 
+func TestRestartUnitRunsAnActiveUnitAgain(t *testing.T) {
+	t.Parallel()
+
+	machine, commands := testMachine(map[string]programAnswer{
+		"restart": {},
+		"show":    {output: "ActiveState=active\nActiveEnterTimestamp=@1797000000\n"},
+	})
+	if _, err := machine.RestartUnit(t.Context(), testUnit); err != nil {
+		t.Fatal(err)
+	}
+	if want := "/usr/bin/systemctl --machine=kubernetes restart istio-install.service"; (*commands)[0] != want {
+		t.Fatalf("command = %q, want %q", (*commands)[0], want)
+	}
+}
+
+func TestSetEnvironment(t *testing.T) {
+	t.Parallel()
+
+	refused := errors.New("exit status 1: Invalid environment assignments")
+	for _, answer := range []error{nil, refused} {
+		machine, commands := testMachine(map[string]programAnswer{"set-environment": {err: answer}})
+		if err := machine.setEnvironment(t.Context(), "A=1", "B=2"); !errors.Is(err, answer) {
+			t.Fatalf("setEnvironment() = %v, want %v", err, answer)
+		}
+		want := []string{"/usr/bin/systemctl --machine=kubernetes set-environment A=1 B=2"}
+		if !reflect.DeepEqual(*commands, want) {
+			t.Fatalf("commands = %q, want %q", *commands, want)
+		}
+	}
+}
+
 // systemctl start exits with 0 for a unit whose condition is not met.
 func TestStartUnitDoesNotReportASkippedUnitAsStarted(t *testing.T) {
 	t.Parallel()

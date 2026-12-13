@@ -8,14 +8,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"net/netip"
 	"time"
 )
-
-// cniUnit installs the cluster's network. It is the only thing in drydock that
-// depends on which CNI the cluster uses; the CNI is not decided, and this is the
-// unit the operating system ships today.
-const cniUnit = "cilium-install.service"
 
 // step is one step of the cluster setup: a unit of the Kubernetes machine.
 //
@@ -28,11 +22,16 @@ const cniUnit = "cilium-install.service"
 type step struct {
 	name string
 	unit string
+	// again runs the unit on every call, also when it is active.
+	again bool
 }
 
 var steps = [...]step{
+	// The unit compares the addresses with those of a cluster that is there. It
+	// runs on every call because a call can come with other addresses.
+	{name: "addresses", unit: "cluster-addresses.service", again: true},
 	{name: "kubeadm", unit: "kubeadm-init.service"},
-	{name: "cni", unit: cniUnit},
+	{name: "cni", unit: "cilium-install.service"},
 	{name: "gateway-api", unit: "gateway-api-install.service"},
 	{name: "istio", unit: "istio-install.service"},
 }
@@ -49,25 +48,28 @@ type stepResult struct {
 	completedAt time.Time
 }
 
-// setUpCluster runs every step in order and returns their results. The first
-// error ends it and names its step. begin is called with the name of each step
-// before it starts.
+// setUpCluster gives the machine the cluster's addresses, runs every step in
+// order and returns their results. The first error ends it and names its step.
+// begin is called with the name of each step before it starts.
 func setUpCluster(
 	ctx context.Context,
 	machine *Machine,
-	ula netip.Prefix,
+	addresses clusterAddresses,
 	begin func(name string),
 ) ([]stepResult, error) {
-	logULANotApplied(ula)
 	results := make([]stepResult, 0, len(steps))
 	for index, step := range steps {
 		begin(step.name)
 		if index == 0 {
-			if err := waitForMachine(ctx, machine); err != nil {
+			if err := prepareMachine(ctx, machine, addresses); err != nil {
 				return nil, fmt.Errorf("%s: %w", step.name, err)
 			}
 		}
-		completedAt, err := machine.StartUnit(ctx, step.unit)
+		start := machine.StartUnit
+		if step.again {
+			start = machine.RestartUnit
+		}
+		completedAt, err := start(ctx, step.unit)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", step.name, err)
 		}
@@ -77,18 +79,13 @@ func setUpCluster(
 	return results, nil
 }
 
-// logULANotApplied says that the ULA of the call ends here: the cluster uses
-// the addresses the operating system configures, the same on every machine.
-//
-// To apply it, two things are missing:
-//
-//   - the division of the /48 into the node address, the pod range and the
-//     Service range, which the specification leaves open ("not yet set");
-//   - with it, units that take these addresses. The operating system fixes them
-//     under fdee:7e57:: in kubeadm.yaml, in 20-node0.network and in the
-//     configuration of the CNI.
-func logULANotApplied(ula netip.Prefix) {
-	slog.Warn("the ULA is not applied yet, the cluster uses the addresses the operating system configures", "ula", ula)
+// prepareMachine waits for the machine and gives its units the addresses. They
+// are gone when the machine stops, so every call gives them again.
+func prepareMachine(ctx context.Context, machine *Machine, addresses clusterAddresses) error {
+	if err := waitForMachine(ctx, machine); err != nil {
+		return err
+	}
+	return machine.setEnvironment(ctx, addresses.environment()...)
 }
 
 // waitForMachine waits until the systemd of the machine takes calls.

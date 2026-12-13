@@ -5,11 +5,9 @@
 package drydock
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -20,8 +18,10 @@ import (
 )
 
 const (
-	testULA     = "fd18:4f1c:14d::/48"
-	kubeadmUnit = "kubeadm-init.service"
+	testULA       = "fd18:4f1c:14d::/48"
+	addressesUnit = "cluster-addresses.service"
+	kubeadmUnit   = "kubeadm-init.service"
+	cniUnit       = "cilium-install.service"
 	// unitAPIServerTimeout is how long kubeadm-init.service waits for the
 	// kube-apiserver.
 	unitAPIServerTimeout = 4 * time.Minute
@@ -30,6 +30,7 @@ const (
 var (
 	errNoBus       = errors.New("exit status 1: Failed to connect to system scope bus")
 	errNoAPIServer = errors.New("exit status 1: Job for kubeadm-init.service failed")
+	errAddresses   = errors.New("exit status 1: Job for cluster-addresses.service failed")
 )
 
 // fakeMachine answers the programs of a Machine as the units of the operating
@@ -38,8 +39,11 @@ type fakeMachine struct {
 	// What /var/lib/cluster keeps when the machine stops: the stages that are
 	// done, by unit. Every unit of a step starts again at its first stage.
 	done map[string]int
+	// cluster is the environment kubeadm made the cluster with.
+	cluster []string
 	// What the machine's systemd knows until the machine stops.
-	active map[string]time.Time
+	active      map[string]time.Time
+	environment []string
 
 	// stopAfter interrupts the unit after that many stages, once.
 	stopUnit  string
@@ -71,6 +75,7 @@ const (
 )
 
 var stages = map[string]int{
+	addressesUnit:                 1,
 	kubeadmUnit:                   kubeadmUnitDone,
 	cniUnit:                       2,
 	"gateway-api-install.service": 2,
@@ -90,6 +95,8 @@ func (f *fakeMachine) machine() *Machine {
 func (f *fakeMachine) boot() {
 	f.boots++
 	f.active = map[string]time.Time{}
+	f.environment = nil
+	delete(f.done, addressesUnit)
 	f.asks = 0
 	f.started, f.ran = nil, nil
 }
@@ -111,8 +118,14 @@ func (f *fakeMachine) run(ctx context.Context, program string, arguments ...stri
 			return "", errNoBus
 		}
 		return "Version=261.4\n", nil
-	case program == systemctl && arguments[1] == "start":
+	case program == systemctl && arguments[1] == "set-environment":
+		f.environment = arguments[2:]
+		return "", nil
+	case program == systemctl && (arguments[1] == "start" || arguments[1] == "restart"):
 		f.started = append(f.started, last)
+		if arguments[1] == "restart" {
+			delete(f.active, last)
+		}
 		return "", f.start(ctx, last)
 	case program == systemctl && arguments[1] == "show":
 		if since := f.active[last]; !since.IsZero() {
@@ -133,7 +146,14 @@ func (f *fakeMachine) start(ctx context.Context, unit string) error {
 	if _, known := stages[unit]; !known {
 		return errors.New("exit status 5: Unit " + unit + " not found")
 	}
-	if unit != kubeadmUnit && f.done[kubeadmUnit] != kubeadmUnitDone {
+	switch {
+	case unit == addressesUnit:
+		if f.cluster != nil && !slices.Equal(f.cluster, f.environment) {
+			return errAddresses
+		}
+	case f.done[addressesUnit] == 0:
+		return errors.New("exit status 1: the node has no address for " + unit)
+	case unit != kubeadmUnit && f.done[kubeadmUnit] != kubeadmUnitDone:
 		return errors.New("exit status 1: no cluster for " + unit)
 	}
 	if unit == kubeadmUnit && f.done[unit] >= kubeletConfigured {
@@ -158,14 +178,22 @@ func (f *fakeMachine) start(ctx context.Context, unit string) error {
 			}
 		}
 		f.done[unit] = max(f.done[unit], stage+1)
+		if unit == kubeadmUnit {
+			f.cluster = f.environment
+		}
 	}
 	f.active[unit] = time.Now()
 	return ctx.Err()
 }
 
 func (f *fakeMachine) setUp(ctx context.Context) ([]stepResult, []string, error) {
+	return f.setUpWith(ctx, testULA)
+}
+
+func (f *fakeMachine) setUpWith(ctx context.Context, ula string) ([]stepResult, []string, error) {
 	var begun []string
-	results, err := setUpCluster(ctx, f.machine(), netip.MustParsePrefix(testULA), func(name string) {
+	addresses := divideULA(netip.MustParsePrefix(ula))
+	results, err := setUpCluster(ctx, f.machine(), addresses, func(name string) {
 		begun = append(begun, name)
 	})
 	return results, begun, err
@@ -211,7 +239,7 @@ func TestSetUpClusterOnEveryBoot(t *testing.T) {
 		if !reflect.DeepEqual(machine.started, stepUnits()) {
 			t.Errorf("started %q, want %q", machine.started, stepUnits())
 		}
-		if want := []string{"kubeadm", "cni", "gateway-api", "istio"}; !reflect.DeepEqual(begun, want) {
+		if want := []string{"addresses", "kubeadm", "cni", "gateway-api", "istio"}; !reflect.DeepEqual(begun, want) {
 			t.Errorf("begun = %q, want %q", begun, want)
 		}
 		if waited := time.Since(begin); waited != 3*askInterval {
@@ -220,14 +248,16 @@ func TestSetUpClusterOnEveryBoot(t *testing.T) {
 
 		results, _, err = machine.setUp(t.Context())
 		checkSetUp(t, machine, results, err)
-		if !reflect.DeepEqual(machine.ran, stepUnits()) {
-			t.Errorf("a second call ran units again: %q", machine.ran)
+		if want := append(stepUnits(), addressesUnit); !reflect.DeepEqual(machine.ran, want) {
+			t.Errorf("after a second call ran %q, want %q", machine.ran, want)
 		}
 
 		machine.boot()
 		results, _, err = machine.setUp(t.Context())
 		checkSetUp(t, machine, results, err)
-		if want := stepUnits()[1:]; !reflect.DeepEqual(machine.ran, want) {
+		if want := slices.DeleteFunc(stepUnits(), func(unit string) bool {
+			return unit == kubeadmUnit
+		}); !reflect.DeepEqual(machine.ran, want) {
 			t.Errorf("after a boot ran %q, want %q without kubeadm init", machine.ran, want)
 		}
 	})
@@ -253,8 +283,11 @@ func TestSetUpClusterFinishesAnInterruptedStep(t *testing.T) {
 					}
 					results, _, err := machine.setUp(t.Context())
 					checkSetUp(t, machine, results, err)
-					if !reflect.DeepEqual(machine.ran, stepUnits()) {
-						t.Errorf("ran %q, want each unit once", machine.ran)
+					ran := slices.DeleteFunc(machine.ran, func(unit string) bool {
+						return unit == addressesUnit
+					})
+					if !reflect.DeepEqual(ran, stepUnits()[1:]) {
+						t.Errorf("ran %q, want each unit once", ran)
 					}
 				})
 			})
@@ -272,7 +305,7 @@ func TestSetUpClusterFinishesAnInterruptedStep(t *testing.T) {
 					checkSetUp(t, machine, results, err)
 					// kubeadm init runs again only if it had not finished.
 					if again, want := slices.Contains(machine.ran, kubeadmUnit),
-						step.unit == kubeadmUnit && stage < initFinished; again != want {
+						step.unit == addressesUnit || step.unit == kubeadmUnit && stage < initFinished; again != want {
 						t.Errorf("kubeadm init ran again: %t, want %t", again, want)
 					}
 				})
@@ -314,7 +347,7 @@ func TestSetUpClusterReturnsTheErrorOfAMachineThatDoesNotAnswer(t *testing.T) {
 		machine.silent = 1000
 		begin := time.Now()
 		_, _, err := machine.setUp(t.Context())
-		if !errors.Is(err, errNoBus) || !strings.HasPrefix(err.Error(), "kubeadm: ") {
+		if !errors.Is(err, errNoBus) || !strings.HasPrefix(err.Error(), "addresses: ") {
 			t.Fatalf("setUpCluster() = %v", err)
 		}
 		if waited := time.Since(begin); waited > machineTimeout || waited < machineTimeout-2*askInterval {
@@ -363,10 +396,10 @@ func TestSetUpClusterLeavesTheWaitForTheAPIServerToKubeadmInit(t *testing.T) {
 			if waited := time.Since(begin); waited != unitAPIServerTimeout {
 				t.Errorf("waited %s, want %s", waited, unitAPIServerTimeout)
 			}
-			if want := []string{kubeadmUnit}; !reflect.DeepEqual(machine.started, want) {
+			if want := []string{addressesUnit, kubeadmUnit}; !reflect.DeepEqual(machine.started, want) {
 				t.Errorf("started %q, want %q", machine.started, want)
 			}
-			if len(machine.ran) != 0 {
+			if slices.Contains(machine.ran, kubeadmUnit) {
 				t.Errorf("ran %q", machine.ran)
 			}
 		})
@@ -390,18 +423,54 @@ func TestSetUpClusterEndsWithItsContextWhileItWaits(t *testing.T) {
 	})
 }
 
-// Not parallel: it replaces the default logger.
-func TestSetUpClusterLogsThatTheULAIsNotApplied(t *testing.T) {
-	var log bytes.Buffer
-	before := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
-	defer slog.SetDefault(before)
+func TestSetUpClusterGivesTheUnitsTheirAddresses(t *testing.T) {
+	t.Parallel()
 
-	if _, _, err := newFakeMachine().setUp(t.Context()); err != nil {
-		t.Fatal(err)
+	machine := newFakeMachine()
+	for range 2 {
+		results, _, err := machine.setUp(t.Context())
+		checkSetUp(t, machine, results, err)
+		if want := divideULA(netip.MustParsePrefix(testULA)).environment(); !reflect.DeepEqual(machine.environment, want) {
+			t.Errorf("environment = %q, want %q", machine.environment, want)
+		}
+		machine.boot()
 	}
-	if count := strings.Count(log.String(), "the ULA is not applied yet"); count != 1 ||
-		!strings.Contains(log.String(), testULA) {
-		t.Fatalf("log = %s", log.String())
+}
+
+// The unit refuses other addresses than the cluster has, in the same boot and
+// after the next one. drydock returns its error and starts nothing else.
+func TestSetUpClusterDoesNotChangeTheAddressesOfACluster(t *testing.T) {
+	t.Parallel()
+
+	for name, between := range map[string]func(*fakeMachine){
+		"same boot": func(*fakeMachine) {},
+		"next boot": (*fakeMachine).boot,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			machine := newFakeMachine()
+			if _, _, err := machine.setUp(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			cluster := machine.cluster
+			between(machine)
+			machine.started = nil
+			results, _, err := machine.setUpWith(t.Context(), "fd00:1:2::/48")
+			if !errors.Is(err, errAddresses) || results != nil ||
+				!strings.HasPrefix(err.Error(), "addresses: "+addressesUnit+": ") ||
+				!strings.Contains(err.Error(), "journal of ") {
+				t.Fatalf("setUpCluster() = %v, %v", results, err)
+			}
+			if want := []string{addressesUnit}; !reflect.DeepEqual(machine.started, want) {
+				t.Errorf("started %q, want %q", machine.started, want)
+			}
+			if !reflect.DeepEqual(machine.cluster, cluster) {
+				t.Errorf("the cluster changed from %q to %q", cluster, machine.cluster)
+			}
+
+			results, _, err = machine.setUp(t.Context())
+			checkSetUp(t, machine, results, err)
+		})
 	}
 }

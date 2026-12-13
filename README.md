@@ -11,8 +11,9 @@ each one finished. The first error ends it and names its step.
 
 | Step | Unit in the machine |
 | --- | --- |
+| `addresses` | `cluster-addresses.service` |
 | `kubeadm` | `kubeadm-init.service` |
-| `cni` | `cniUnit` in `cluster.go` |
+| `cni` | `cilium-install.service` |
 | `gateway-api` | `gateway-api-install.service` |
 | `istio` | `istio-install.service` |
 
@@ -28,9 +29,20 @@ It runs at every boot, and a call after an interruption finishes the job:
 drydock keeps no record of its own: systemd and the kube-apiserver know how far
 the setup is.
 
-The ULA is not applied yet: the cluster uses the addresses the operating system
-configures, and drydock logs that. What is missing is written at
-`logULANotApplied` in `cluster.go`.
+All addresses of the cluster are in the ULA, a /48 that belongs to this machine
+alone. For `fd18:4f1c:14d::/48`:
+
+| Variable | Value |
+| --- | --- |
+| `CLUSTER_NODE_ADDRESS` | `fd18:4f1c:14d::1` |
+| `CLUSTER_POD_RANGE` | `fd18:4f1c:14d:100::/56` |
+| `CLUSTER_SERVICE_RANGE` | `fd18:4f1c:14d:200::/112` |
+
+Before the first unit, drydock gives them to the systemd of the machine
+(`systemctl --machine=kubernetes set-environment`), which passes them to every
+unit it starts. They are gone when the machine stops, and the next call gives them
+again. `cluster-addresses.service` runs on every call and fails if a cluster with
+other addresses is there; then nothing is changed.
 
 `GetStatus` returns the state of the last `StartBootstrap` call, from memory.
 
