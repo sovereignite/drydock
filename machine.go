@@ -17,7 +17,6 @@ import (
 
 const (
 	systemctl  = "/usr/bin/systemctl"
-	systemdRun = "/usr/bin/systemd-run"
 	journalctl = "/usr/bin/journalctl"
 
 	// unitJournalLines is how much of a unit's journal its error carries.
@@ -28,8 +27,8 @@ const (
 // not met. Nothing ran, although systemctl start exits with 0.
 var ErrConditionNotMet = errors.New("systemd skipped the unit, a condition of it is not met")
 
-// Machine starts units and runs commands in one systemd-nspawn machine through
-// the machine's own systemd, with the --machine= option of systemd's programs.
+// Machine starts units in one systemd-nspawn machine through the machine's own
+// systemd, with the --machine= option of systemd's programs.
 type Machine struct {
 	name string
 	run  func(ctx context.Context, program string, arguments ...string) (string, error)
@@ -96,15 +95,6 @@ func (m *Machine) state(ctx context.Context, unit string) (map[string]string, er
 func (m *Machine) answers(ctx context.Context) error {
 	_, err := m.systemctl(ctx, "show", "--property=Version")
 	return err
-}
-
-// kubectl asks the kube-apiserver in the machine. It runs there because the
-// cluster's network exists only in the machine.
-func (m *Machine) kubectl(ctx context.Context, arguments ...string) (string, error) {
-	return m.run(ctx, systemdRun, append([]string{
-		"--machine=" + m.name, "--pipe", "--wait", "--quiet", "--collect",
-		"/usr/bin/kubectl", "--kubeconfig=/etc/kubernetes/admin.conf", "--request-timeout=10s",
-	}, arguments...)...)
 }
 
 func (m *Machine) systemctl(ctx context.Context, arguments ...string) (string, error) {
