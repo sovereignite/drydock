@@ -55,6 +55,7 @@ var steps = [...]step{
 	{"gateway-api", startUnit("gateway-api-install.service")},
 	{meshCAStep, (*cluster).makeMeshCA},
 	{"istio", startUnit("istio-install.service")},
+	{"wireguard", startUnit("wireguard-install.service")},
 }
 
 const (

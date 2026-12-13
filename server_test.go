@@ -94,7 +94,7 @@ func TestStartBootstrapReturnsEachStepOnEveryCall(t *testing.T) {
 				t.Errorf("step %d = %v, want %q", index, result, steps[index].name)
 			}
 		}
-		checkStatus(t, server, completeState, "istio", "is set up")
+		checkStatus(t, server, completeState, "wireguard", "is set up")
 		checkSteps(t, server, slices.Repeat([]pb.BootstrapState{completeState}, len(steps))...)
 	}
 }
@@ -122,7 +122,7 @@ func TestGetStatusFollowsStartBootstrap(t *testing.T) {
 		}
 		checkStatus(t, server, inProgressState, "cni", "being set up")
 		checkSteps(t, server,
-			completeState, completeState, inProgressState, notStartedState, notStartedState, notStartedState)
+			completeState, completeState, inProgressState, notStartedState, notStartedState, notStartedState, notStartedState)
 		return errors.New("no network")
 	}
 	_, err := server.StartBootstrap(t.Context(), testRequest())
@@ -130,7 +130,7 @@ func TestGetStatusFollowsStartBootstrap(t *testing.T) {
 		t.Fatalf("StartBootstrap() = %v", err)
 	}
 	checkStatus(t, server, failedState, "cni", "no network")
-	checkSteps(t, server, completeState, completeState, failedState, notStartedState, notStartedState, notStartedState)
+	checkSteps(t, server, completeState, completeState, failedState, notStartedState, notStartedState, notStartedState, notStartedState)
 	failed, err := server.GetStatus(t.Context(), &emptypb.Empty{})
 	if err != nil {
 		t.Fatal(err)
@@ -145,14 +145,14 @@ func TestGetStatusFollowsStartBootstrap(t *testing.T) {
 		if unit == addressesUnit {
 			checkStatus(t, server, inProgressState, "addresses", "being set up")
 			checkSteps(t, server,
-				inProgressState, completeState, notStartedState, notStartedState, notStartedState, notStartedState)
+				inProgressState, completeState, notStartedState, notStartedState, notStartedState, notStartedState, notStartedState)
 		}
 		return nil
 	}
 	if _, err := server.StartBootstrap(t.Context(), testRequest()); err != nil {
 		t.Fatal(err)
 	}
-	checkStatus(t, server, completeState, "istio", "is set up")
+	checkStatus(t, server, completeState, "wireguard", "is set up")
 	if failed.GetState() != failedState || failed.GetSteps()[2].GetState() != failedState {
 		t.Errorf("a returned status changed: %v", failed)
 	}
@@ -169,7 +169,7 @@ func TestGetStatusBetweenTwoSteps(t *testing.T) {
 			checkStatus(t, server, inProgressState, step.name, "being set up")
 		}
 	}
-	checkStatus(t, server, completeState, "istio", "is set up")
+	checkStatus(t, server, completeState, "wireguard", "is set up")
 }
 
 // lockedMachine is a machine whose user has to enter the PIN after every restart.
@@ -261,14 +261,14 @@ func TestTheClusterComesBackWhileTheKeyHardwareIsLocked(t *testing.T) {
 				m.signError, m.asked = test.signError, 0
 				server := m.newServer(t)
 				start(t, server)
-				checkStatus(t, server, completeState, "istio", setUp)
+				checkStatus(t, server, completeState, "wireguard", setUp)
 				checkSteps(t, server, slices.Repeat([]pb.BootstrapState{completeState}, len(steps))...)
 				checkMessage(t, server, test.message)
 				if m.asked != 0 && !due {
 					t.Error("admiralty was asked for a signature")
 				}
 				// kubeadm made the cluster's other CAs in its one run.
-				if want := []string{addressesUnit, cniUnit, gatewayUnit, istioUnit}; !reflect.DeepEqual(m.ran, want) {
+				if want := []string{addressesUnit, cniUnit, gatewayUnit, istioUnit, wireguardUnit}; !reflect.DeepEqual(m.ran, want) {
 					t.Errorf("ran %q, want %q", m.ran, want)
 				}
 				if !reflect.DeepEqual(m.cluster, environment) {
@@ -317,12 +317,12 @@ func TestAClusterWithoutAMeshCANeedsThePIN(t *testing.T) {
 			t.Fatalf("StartBootstrap() = %v", err)
 		}
 		checkStatus(t, server, failedState, "mesh-ca", "the key hardware is locked")
-		checkSteps(t, server, completeState, completeState, completeState, completeState, failedState, notStartedState)
+		checkSteps(t, server, completeState, completeState, completeState, completeState, failedState, notStartedState, notStartedState)
 
 		m.signError, m.ran = nil, nil
 		start(t, server)
 		checkMessage(t, server, "the cluster is set up")
-		if want := []string{addressesUnit, istioUnit}; !reflect.DeepEqual(m.ran, want) {
+		if want := []string{addressesUnit, istioUnit, wireguardUnit}; !reflect.DeepEqual(m.ran, want) {
 			t.Errorf("after the unlocking ran %q, want %q", m.ran, want)
 		}
 		checkIstiodTakes(t, m.secret)

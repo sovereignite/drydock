@@ -18,6 +18,7 @@ its step.
 | `gateway-api` | `gateway-api-install.service` |
 | `mesh-ca` | `sovereignite-drydock mesh-ca` |
 | `istio` | `istio-install.service` |
+| `wireguard` | `wireguard-install.service` |
 
 It runs at every boot, and a call after an interruption finishes the job:
 

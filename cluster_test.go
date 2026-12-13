@@ -29,6 +29,7 @@ const (
 	meshCAProgram = "sovereignite-drydock mesh-ca"
 	gatewayUnit   = "gateway-api-install.service"
 	istioUnit     = "istio-install.service"
+	wireguardUnit = "wireguard-install.service"
 	// unitAPIServerTimeout is how long kubeadm-init.service waits for the
 	// kube-apiserver.
 	unitAPIServerTimeout = 4 * time.Minute
@@ -88,6 +89,7 @@ var stages = map[string]int{
 	gatewayUnit:   2,
 	meshCAProgram: 2,
 	istioUnit:     2,
+	wireguardUnit: 3,
 }
 
 func newFakeMachine() *fakeMachine {
@@ -272,7 +274,7 @@ func (f *fakeMachine) setUpWith(ctx context.Context, ula string) ([]*pb.Bootstra
 // stepUnits are what each step starts in the machine.
 func stepUnits() []string {
 	return []string{
-		addressesUnit, kubeadmUnit, cniUnit, gatewayUnit, meshCAProgram, istioUnit,
+		addressesUnit, kubeadmUnit, cniUnit, gatewayUnit, meshCAProgram, istioUnit, wireguardUnit,
 	}
 }
 
