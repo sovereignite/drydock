@@ -8,8 +8,10 @@ package drydock
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -25,7 +28,8 @@ import (
 type Server struct {
 	pb.UnimplementedBootstrapServer
 
-	machine *Machine
+	machine  *Machine
+	signMesh MeshCASigner
 
 	// setup lets one StartBootstrap call run at a time.
 	setup sync.Mutex
@@ -35,8 +39,9 @@ type Server struct {
 	current *pb.BootstrapStatus
 }
 
-// NewServer returns a server that sets up the cluster in the given machine.
-func NewServer(machine *Machine) *Server {
+// NewServer returns a server that sets up the cluster in the given machine and
+// has the CA of its mesh signed by signMesh.
+func NewServer(machine *Machine, signMesh MeshCASigner) *Server {
 	current := &pb.BootstrapStatus{
 		State:   pb.BootstrapState_BOOTSTRAP_STATE_NOT_STARTED,
 		Message: "bootstrap has not started",
@@ -44,7 +49,7 @@ func NewServer(machine *Machine) *Server {
 	for _, step := range steps {
 		current.Steps = append(current.Steps, notStarted(step.name))
 	}
-	return &Server{machine: machine, current: current}
+	return &Server{machine: machine, signMesh: signMesh, current: current}
 }
 
 // GetStatus returns where the last StartBootstrap call of this process is, with the
@@ -58,6 +63,10 @@ func (s *Server) GetStatus(context.Context, *emptypb.Empty) (*pb.BootstrapStatus
 // StartBootstrap sets up the cluster, finishes one whose setup was interrupted
 // or brings back one that is complete, and returns the result of each step. The
 // error names the step that failed.
+//
+// A cluster that is there needs no signature, so it comes back while the key
+// hardware is locked. The call after the unlocking renews the CA of the mesh if
+// that is due, and changes nothing else.
 func (s *Server) StartBootstrap(
 	ctx context.Context,
 	request *pb.StartBootstrapRequest,
@@ -66,12 +75,24 @@ func (s *Server) StartBootstrap(
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	trustDomain := request.GetIpnsName()
+	if err := checkTrustDomain(trustDomain); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 	s.setup.Lock()
 	defer s.setup.Unlock()
 
-	cluster := &cluster{machine: s.machine, addresses: divideULA(ula)}
+	cluster := &cluster{
+		machine:     s.machine,
+		addresses:   divideULA(ula),
+		trustDomain: trustDomain,
+		signMesh:    s.signMesh,
+	}
 	if err := cluster.setUp(ctx, s.report); err != nil {
 		return nil, err
+	}
+	if cluster.notRenewed != "" {
+		s.say("the cluster is set up; " + cluster.notRenewed)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -111,6 +132,15 @@ func (s *Server) report(reported *pb.BootstrapStep) {
 	s.current = current
 }
 
+// say replaces the message of the status.
+func (s *Server) say(message string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current := proto.CloneOf(s.current)
+	current.Message = message
+	s.current = current
+}
+
 func notStarted(name string) *pb.BootstrapStep {
 	return &pb.BootstrapStep{Name: name, State: pb.BootstrapState_BOOTSTRAP_STATE_NOT_STARTED}
 }
@@ -130,4 +160,16 @@ func parseULA(value string) (netip.Prefix, error) {
 		return netip.Prefix{}, fmt.Errorf("%s is not a /48 in fd00::/8", value)
 	}
 	return ula, nil
+}
+
+// checkTrustDomain checks that a name can be the trust domain of SPIFFE IDs
+// (SPIFFE-ID, section 2.1).
+func checkTrustDomain(name string) error {
+	if name == "" {
+		return errors.New("the machine's IPNS name is missing")
+	}
+	if len(name) > 255 || strings.Trim(name, "abcdefghijklmnopqrstuvwxyz0123456789.-_") != "" {
+		return fmt.Errorf("%q cannot be the trust domain of the mesh", name)
+	}
+	return nil
 }

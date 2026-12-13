@@ -6,6 +6,7 @@ package drydock
 
 import (
 	"context"
+	"encoding/pem"
 	"errors"
 	"reflect"
 	"strings"
@@ -232,5 +233,83 @@ func TestRunProgramSeparatesOutputAndError(t *testing.T) {
 	}
 	if _, err := runProgram(t.Context(), "/nonexistent"); err == nil {
 		t.Fatal("runProgram(/nonexistent) succeeded")
+	}
+}
+
+const testBlock = "-----BEGIN CERTIFICATE REQUEST-----\nYXNr\n-----END CERTIFICATE REQUEST-----\n"
+
+// The program keeps its standard output open until it has its answer.
+func TestAskProgramAnswersWhatTheProgramAsks(t *testing.T) {
+	t.Parallel()
+
+	const script = `printf %s '` + testBlock + `'; answer=$(cat); echo "got $answer" >&2; [ "$answer" = "answer to ask" ]`
+	answer := func(_ context.Context, request *pem.Block) ([]byte, error) {
+		return append([]byte("answer to "), request.Bytes...), nil
+	}
+	if err := askProgram(t.Context(), answer, "/bin/sh", "-c", script); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAskProgramReturnsWhatWentWrong(t *testing.T) {
+	t.Parallel()
+
+	locked := errors.New("the key hardware is locked")
+	for name, test := range map[string]struct {
+		script string
+		answer error
+		want   string
+	}{
+		"the program fails before it asks":   {"echo no cluster >&2; exit 3", nil, "exit status 3: no cluster"},
+		"the program fails after the answer": {"printf %s '" + testBlock + "'; cat >&2; exit 4", nil, "exit status 4: yes"},
+		"the program asks no whole question": {"echo hello", nil, "read what the program asks"},
+		"no answer":                          {"printf %s '" + testBlock + "'; cat; echo no answer >&2; exit 5", locked, locked.Error()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			answer := func(context.Context, *pem.Block) ([]byte, error) { return []byte("yes"), test.answer }
+			err := askProgram(t.Context(), answer, "/bin/sh", "-c", test.script)
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("askProgram() = %v, want %q", err, test.want)
+			}
+			if test.answer != nil && !errors.Is(err, test.answer) {
+				t.Fatalf("askProgram() = %v does not wrap %v", err, test.answer)
+			}
+		})
+	}
+}
+
+func TestAskProgramDoesNotAnswerAProgramThatDoesNotAsk(t *testing.T) {
+	t.Parallel()
+
+	if err := askProgram(t.Context(), func(context.Context, *pem.Block) ([]byte, error) {
+		t.Error("answered")
+		return nil, nil
+	}, "/bin/sh", "-c", "exit 0"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// In the machine the program goes on when systemd-run is killed, and keeps the
+// other end of the pipe open.
+func TestAskProgramEndsWithItsContext(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	ended := make(chan error, 1)
+	go func() {
+		ended <- askProgram(ctx, func(context.Context, *pem.Block) ([]byte, error) {
+			return nil, nil
+		}, "/bin/sh", "-c", "sleep 20 & wait")
+	}()
+	select {
+	case err := <-ended:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("askProgram() = %v, want context.DeadlineExceeded", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("askProgram did not end")
 	}
 }

@@ -5,10 +5,13 @@
 package drydock
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -17,6 +20,7 @@ import (
 
 const (
 	systemctl  = "/usr/bin/systemctl"
+	systemdRun = "/usr/bin/systemd-run"
 	journalctl = "/usr/bin/journalctl"
 
 	// unitJournalLines is how much of a unit's journal its error carries.
@@ -27,16 +31,20 @@ const (
 // not met. Nothing ran, although systemctl start exits with 0.
 var ErrConditionNotMet = errors.New("systemd skipped the unit, a condition of it is not met")
 
-// Machine starts units in one systemd-nspawn machine through the machine's own
-// systemd, with the --machine= option of systemd's programs.
+// Machine starts units and programs in one systemd-nspawn machine through the
+// machine's own systemd, with the --machine= option of systemd's programs.
 type Machine struct {
 	name string
 	run  func(ctx context.Context, program string, arguments ...string) (string, error)
+	ask  func(ctx context.Context, answer answerFunc, program string, arguments ...string) error
 }
+
+// answerFunc returns the answer to what a program asks.
+type answerFunc func(ctx context.Context, request *pem.Block) ([]byte, error)
 
 // NewMachine returns the machine with the given machinectl name.
 func NewMachine(name string) *Machine {
-	return &Machine{name: name, run: runProgram}
+	return &Machine{name: name, run: runProgram, ask: askProgram}
 }
 
 // StartUnit starts a unit, waits until its start job ends and returns when the
@@ -116,6 +124,17 @@ func (m *Machine) setEnvironment(ctx context.Context, variables ...string) error
 	return nil
 }
 
+// Answer runs a program in the machine and answers what it asks: one PEM block on
+// its standard output, for which it gets the answer on its standard input. A
+// program that ends without asking gets none.
+//
+// When ctx ends or this process stops, the program's standard input ends.
+func (m *Machine) Answer(ctx context.Context, answer answerFunc, command ...string) error {
+	return m.ask(ctx, answer, systemdRun, append([]string{
+		"--machine=" + m.name, "--pipe", "--wait", "--quiet", "--collect", "--service-type=exec",
+	}, command...)...)
+}
+
 func (m *Machine) systemctl(ctx context.Context, arguments ...string) (string, error) {
 	return m.run(ctx, systemctl, append([]string{"--machine=" + m.name}, arguments...)...)
 }
@@ -177,4 +196,77 @@ func runProgram(ctx context.Context, program string, arguments ...string) (strin
 		return "", err
 	}
 	return stdout.String(), nil
+}
+
+// askProgram starts a program and answers the one thing it asks. The error
+// carries what the program writes to standard error.
+func askProgram(ctx context.Context, answer answerFunc, program string, arguments ...string) error {
+	var stderr bytes.Buffer
+	command := exec.CommandContext(ctx, program, arguments...)
+	command.Stderr = &stderr
+	// The other ends of the pipes are also open in the machine, where the program
+	// goes on for a while when ctx ends.
+	command.WaitDelay = time.Second
+	stdin, err := command.StdinPipe()
+	if err != nil {
+		return err
+	}
+	stdout, err := command.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := command.Start(); err != nil {
+		return err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = stdout.Close() })
+	defer stop()
+	answerErr := answerProgram(ctx, stdout, stdin, answer)
+	_, _ = io.Copy(io.Discard, stdout)
+	err = command.Wait()
+	switch {
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case answerErr != nil:
+		return answerErr
+	case err != nil:
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return nil
+}
+
+// answerProgram reads what a program asks and writes the answer. It always closes
+// the program's standard input, so a program that gets no answer ends.
+func answerProgram(ctx context.Context, stdout io.Reader, stdin io.WriteCloser, answer answerFunc) error {
+	defer func() { _ = stdin.Close() }()
+	request, err := readBlock(stdout)
+	if request == nil || err != nil {
+		return err
+	}
+	reply, err := answer(ctx, request)
+	if err != nil {
+		return err
+	}
+	// If the program has ended, its own error says why.
+	_, _ = stdin.Write(reply)
+	return nil
+}
+
+// readBlock reads one PEM block, and nothing behind it: the pipe stays open after
+// it. It returns no block if there is nothing to read.
+func readBlock(from io.Reader) (*pem.Block, error) {
+	var text []byte
+	lines := bufio.NewReader(from)
+	for {
+		line, err := lines.ReadBytes('\n')
+		text = append(text, line...)
+		if block, _ := pem.Decode(text); block != nil {
+			return block, nil
+		}
+		if errors.Is(err, io.EOF) && len(bytes.TrimSpace(text)) == 0 {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read what the program asks: %w", err)
+		}
+	}
 }

@@ -32,8 +32,7 @@ func divideULA(ula netip.Prefix) clusterAddresses {
 	}
 }
 
-// environment returns the variables the units of the machine read the addresses
-// from.
+// environment returns the variables with the addresses.
 func (a clusterAddresses) environment() []string {
 	return []string{
 		"CLUSTER_NODE_ADDRESS=" + a.node.String(),

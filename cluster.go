@@ -6,6 +6,7 @@ package drydock
 
 import (
 	"context"
+	"encoding/pem"
 	"fmt"
 	"log/slog"
 	"time"
@@ -18,9 +19,21 @@ import (
 type cluster struct {
 	machine   *Machine
 	addresses clusterAddresses
+	// trustDomain is that of the mesh: the machine's name.
+	trustDomain string
+	signMesh    MeshCASigner
+	// notRenewed says why the CA of the mesh is due for renewal and still the old
+	// one. It is empty otherwise.
+	notRenewed string
 }
 
-// step is one step of the cluster setup. Each one is a unit of the Kubernetes
+// environment returns the variables from which the units of the machine read the
+// cluster's addresses and its trust domain.
+func (c *cluster) environment() []string {
+	return append(c.addresses.environment(), "CLUSTER_TRUST_DOMAIN="+c.trustDomain)
+}
+
+// step is one step of the cluster setup. All but one are a unit of the Kubernetes
 // machine.
 //
 // A step can be interrupted at any point and is started again by the next call.
@@ -40,10 +53,17 @@ var steps = [...]step{
 	{"kubeadm", startUnit("kubeadm-init.service")},
 	{"cni", startUnit("cilium-install.service")},
 	{"gateway-api", startUnit("gateway-api-install.service")},
+	{meshCAStep, (*cluster).makeMeshCA},
 	{"istio", startUnit("istio-install.service")},
 }
 
 const (
+	// drydockProgram is this program, in the machine as on the host.
+	drydockProgram = "/usr/bin/sovereignite-drydock"
+	// MeshCACommand is the argument with which it runs MakeMeshCA.
+	MeshCACommand = "mesh-ca"
+	meshCAStep    = "mesh-ca"
+
 	askInterval = 2 * time.Second
 	// machineTimeout is the start timeout of systemd-nspawn@.service.
 	machineTimeout = 2 * time.Minute
@@ -97,10 +117,45 @@ func (c *cluster) setAddresses(ctx context.Context) (time.Time, error) {
 	if err := waitForMachine(ctx, c.machine); err != nil {
 		return time.Time{}, err
 	}
-	if err := c.machine.setEnvironment(ctx, c.addresses.environment()...); err != nil {
+	if err := c.machine.setEnvironment(ctx, c.environment()...); err != nil {
 		return time.Time{}, err
 	}
 	return c.machine.RestartUnit(ctx, "cluster-addresses.service")
+}
+
+// makeMeshCA runs drydock's own program in the machine, which has the same /usr,
+// and has the request it writes signed. That program only asks if the cluster has
+// no CA for its mesh or if the renewal is due.
+//
+// After a restart of the host nothing can be signed until the user has entered the
+// PIN. A cluster whose mesh has a CA then goes on with it, and the next call tries
+// again.
+func (c *cluster) makeMeshCA(ctx context.Context) (time.Time, error) {
+	var renewal bool
+	var signErr error
+	err := c.machine.Answer(ctx, func(ctx context.Context, request *pem.Block) ([]byte, error) {
+		renewal = request.Headers[renewalHeader] != ""
+		var certificates [][]byte
+		if certificates, signErr = c.signMesh(ctx, request.Bytes); signErr != nil {
+			return nil, signErr
+		}
+		var answer []byte
+		for _, certificate := range certificates {
+			answer = append(answer, encodeCertificate(certificate)...)
+		}
+		return answer, nil
+	}, drydockProgram, MeshCACommand)
+	if err != nil {
+		if !renewal || signErr == nil {
+			return time.Time{}, err
+		}
+		c.notRenewed = "the CA of the mesh was not renewed: " + signErr.Error()
+		if pb.ErrorDetailOf(signErr).GetReason() == pb.ErrorReason_ERROR_REASON_KEY_HARDWARE_LOCKED {
+			c.notRenewed = "the renewal of the mesh's CA waits for the PIN"
+		}
+		slog.Warn(c.notRenewed)
+	}
+	return time.Now(), nil
 }
 
 // waitForMachine waits until the systemd of the machine takes calls.

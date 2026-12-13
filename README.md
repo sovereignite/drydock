@@ -5,22 +5,25 @@ Sets up the Kubernetes cluster of a Sovereignite machine. Extracted from
 
 `cmd/drydock` answers the `sovereignite.v1.Bootstrap` calls on
 `/run/sovereignite/drydock.sock`; systemd listens on that socket and starts the
-program on the first call. `StartBootstrap` gets the machine's ULA, starts one
-unit after the other in the systemd-nspawn machine `kubernetes` and returns when
-each one finished. The first error ends it and names its step.
+program on the first call. `StartBootstrap` gets the machine's ULA and its IPNS
+name, starts one unit or program after the other in the systemd-nspawn machine
+`kubernetes` and returns when each one finished. The first error ends it and names
+its step.
 
-| Step | Unit in the machine |
+| Step | What runs in the machine |
 | --- | --- |
 | `addresses` | `cluster-addresses.service` |
 | `kubeadm` | `kubeadm-init.service` |
 | `cni` | `cilium-install.service` |
 | `gateway-api` | `gateway-api-install.service` |
+| `mesh-ca` | `sovereignite-drydock mesh-ca` |
 | `istio` | `istio-install.service` |
 
 It runs at every boot, and a call after an interruption finishes the job:
 
 - When only drydock stopped, the unit went on in the machine. Starting it again
-  joins its start job or finds it done.
+  joins its start job or finds it done. Only `mesh-ca` ends with drydock and starts
+  again.
 - When the machine stopped, every unit runs again. `kubeadm-init.service` runs
   what `kubeadm init` has not done yet. Once kubeadm has configured the kubelet,
   the unit first waits for the kube-apiserver; after 4 minutes without an answer
@@ -38,11 +41,34 @@ alone. For `fd18:4f1c:14d::/48`:
 | `CLUSTER_POD_RANGE` | `fd18:4f1c:14d:100::/56` |
 | `CLUSTER_SERVICE_RANGE` | `fd18:4f1c:14d:200::/112` |
 
-Before the first unit, drydock gives them to the systemd of the machine
+`CLUSTER_TRUST_DOMAIN` is the trust domain of the Istio mesh: the IPNS name.
+
+Before the first unit, drydock gives these variables to the systemd of the machine
 (`systemctl --machine=kubernetes set-environment`), which passes them to every
 unit it starts. They are gone when the machine stops, and the next call gives them
 again. `cluster-addresses.service` runs on every call and fails if a cluster with
 other addresses is there; then nothing is changed.
+
+## The CA of the mesh
+
+`sovereignite-drydock mesh-ca` makes the private key in the machine and writes a
+certificate request to its standard output. drydock has admiralty sign it
+(`IssueMeshCA`) and sends the certificates back on the program's standard input.
+The program stores both in the Secret `istio-system/cacerts`, from which istiod
+reads them. The key is nowhere else.
+
+Every `StartBootstrap` call runs it. It makes a new key and asks for a new
+certificate when two thirds of the life of the old one have passed, and otherwise
+does nothing. istiod takes the new CA without a restart. `root-cert.pem` keeps an
+older device root CA until that ends, so running workloads and new ones accept
+each other, and their connections stay open. For a list of root CAs that changes,
+istiod needs `ISTIO_MULTIROOT_MESH=true`.
+
+After a restart of the host, admiralty cannot sign until the user has entered the
+PIN. A cluster whose mesh has a CA needs no signature and comes back without the
+PIN. If the renewal is due, `GetStatus` says that it waits for the PIN, and the
+next `StartBootstrap` call tries again. Only a cluster whose mesh has no CA yet
+returns admiralty's error, with armory's reason.
 
 ## Status
 
@@ -66,7 +92,7 @@ go test ./...
 
 drydock runs on the host, with the systemd units
 `os/systemd/sovereignite-drydock.{socket,service}`. It calls admiralty and armory
-on their sockets.
+on their sockets. The machine needs the same program for the step `mesh-ca`.
 
 ## License
 

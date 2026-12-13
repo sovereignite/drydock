@@ -91,6 +91,9 @@ type machine struct {
 
 	identity identity
 	owner    string
+
+	request []byte
+	err     error
 }
 
 func (m *machine) GetOwner(context.Context, *emptypb.Empty, ...grpc.CallOption) (*pb.GetOwnerResponse, error) {
@@ -112,13 +115,23 @@ func (m *machine) SignHandshake(
 	return &pb.SignHandshakeResponse{Signature: signature}, err
 }
 
+func (m *machine) IssueMeshCA(
+	_ context.Context, request *pb.IssueMeshCARequest, _ ...grpc.CallOption,
+) (*pb.IssueMeshCAResponse, error) {
+	if m.err != nil {
+		return nil, m.err
+	}
+	m.request = request.GetCertificateRequestDer()
+	return &pb.IssueMeshCAResponse{CertificateChainDer: [][]byte{[]byte("CA"), []byte("root")}}, nil
+}
+
 // The owner's application asks for the state of the setup, and can do nothing else.
 func TestTheApplicationMayOnlyAskForTheStatus(t *testing.T) {
 	t.Parallel()
 
 	application := newIdentity(t)
 	m := &machine{identity: newIdentity(t), owner: application.name}
-	config := portConfig(drydock.NewServer(drydock.NewMachine(machineName)), m, m)
+	config := portConfig(drydock.NewServer(drydock.NewMachine(machineName), signMeshCA(m)), m, m)
 	networktest.OnLoopback(&config)
 	port, err := network.NewPort(config)
 	if err != nil {
@@ -170,5 +183,23 @@ func TestTheApplicationMayOnlyAskForTheStatus(t *testing.T) {
 	_, err = dial(newIdentity(t)).GetStatus(t.Context(), &emptypb.Empty{})
 	if status.Code(err) != codes.PermissionDenied {
 		t.Errorf("GetStatus() of another application = %v, want PermissionDenied", err)
+	}
+}
+
+func TestSignMeshCA(t *testing.T) {
+	t.Parallel()
+
+	m := &machine{}
+	chain, err := signMeshCA(m)(t.Context(), []byte("request"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(m.request) != "request" || !reflect.DeepEqual(chain, [][]byte{[]byte("CA"), []byte("root")}) {
+		t.Errorf("request = %q, chain = %q", m.request, chain)
+	}
+
+	m.err = status.Error(codes.FailedPrecondition, "the key hardware is locked")
+	if _, err := signMeshCA(m)(t.Context(), nil); !errors.Is(err, m.err) {
+		t.Errorf("signMeshCA() = %v, want %v", err, m.err)
 	}
 }

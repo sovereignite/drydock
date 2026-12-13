@@ -6,6 +6,7 @@ package drydock
 
 import (
 	"context"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -21,9 +22,11 @@ import (
 
 const (
 	testULA       = "fd18:4f1c:14d::/48"
+	testName      = "k51qzi5uqu5dh9ihj4p2v5sl3hxvv27ryx2w0xrsv6jmmqi91t9xp8p9kaipc2"
 	addressesUnit = "cluster-addresses.service"
 	kubeadmUnit   = "kubeadm-init.service"
 	cniUnit       = "cilium-install.service"
+	meshCAProgram = "sovereignite-drydock mesh-ca"
 	gatewayUnit   = "gateway-api-install.service"
 	istioUnit     = "istio-install.service"
 	// unitAPIServerTimeout is how long kubeadm-init.service waits for the
@@ -83,6 +86,7 @@ var stages = map[string]int{
 	kubeadmUnit:   kubeadmUnitDone,
 	cniUnit:       2,
 	gatewayUnit:   2,
+	meshCAProgram: 2,
 	istioUnit:     2,
 }
 
@@ -92,7 +96,7 @@ func newFakeMachine() *fakeMachine {
 
 func (f *fakeMachine) machine() *Machine {
 	machine := NewMachine("kubernetes")
-	machine.run = f.run
+	machine.run, machine.ask = f.run, f.ask
 	return machine
 }
 
@@ -140,6 +144,44 @@ func (f *fakeMachine) run(ctx context.Context, program string, arguments ...stri
 	return "", fmt.Errorf("unexpected command %s %q", program, arguments)
 }
 
+// ask is drydock's own program in the machine. It asks for a signature unless the
+// mesh has its CA. It does not survive drydock: its standard input ends.
+func (f *fakeMachine) ask(ctx context.Context, answer answerFunc, program string, arguments ...string) error {
+	if program != systemdRun || !slices.Contains(arguments, "--machine=kubernetes") ||
+		!slices.Equal(arguments[len(arguments)-2:], []string{"/usr/bin/sovereignite-drydock", "mesh-ca"}) {
+		return fmt.Errorf("unexpected command %s %q", program, arguments)
+	}
+	f.started = append(f.started, meshCAProgram)
+	if err := f.broken[meshCAProgram]; err != nil {
+		return err
+	}
+	if f.done[kubeadmUnit] != kubeadmUnitDone {
+		return errors.New("exit status 1: no cluster for " + meshCAProgram)
+	}
+	if f.done[meshCAProgram] != stages[meshCAProgram] {
+		f.ran = append(f.ran, meshCAProgram)
+		if err := f.interrupt(meshCAProgram, 0); err != nil {
+			return err
+		}
+		certificates, err := answer(ctx, &pem.Block{Bytes: []byte("request")})
+		if err != nil {
+			return err
+		}
+		if string(certificates) != string(encodeCertificate([]byte("signed request"))) {
+			return fmt.Errorf("the mesh CA got %q", certificates)
+		}
+		if err := f.interrupt(meshCAProgram, 1); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		f.done[meshCAProgram] = stages[meshCAProgram]
+	}
+	f.active[meshCAProgram] = time.Now()
+	return nil
+}
+
 // interrupt stops drydock or the machine if this is the stage for it.
 func (f *fakeMachine) interrupt(unit string, stage int) error {
 	if unit != f.stopUnit || stage != f.stopAfter {
@@ -152,6 +194,11 @@ func (f *fakeMachine) interrupt(unit string, stage int) error {
 		return errNoBus
 	}
 	return nil
+}
+
+// signMesh is admiralty.
+func signMesh(ctx context.Context, request []byte) ([][]byte, error) {
+	return [][]byte{append([]byte("signed "), request...)}, ctx.Err()
 }
 
 func (f *fakeMachine) start(ctx context.Context, unit string) error {
@@ -173,6 +220,8 @@ func (f *fakeMachine) start(ctx context.Context, unit string) error {
 		return errors.New("exit status 1: the node has no address for " + unit)
 	case unit != kubeadmUnit && f.done[kubeadmUnit] != kubeadmUnitDone:
 		return errors.New("exit status 1: no cluster for " + unit)
+	case unit == istioUnit && f.done[meshCAProgram] == 0:
+		return errors.New("exit status 1: the mesh has no CA")
 	}
 	if unit == kubeadmUnit && f.done[unit] >= kubeletConfigured {
 		time.Sleep(min(f.apiLate, unitAPIServerTimeout))
@@ -205,7 +254,12 @@ func (f *fakeMachine) setUp(ctx context.Context) ([]*pb.BootstrapStep, error) {
 }
 
 func (f *fakeMachine) setUpWith(ctx context.Context, ula string) ([]*pb.BootstrapStep, error) {
-	cluster := &cluster{machine: f.machine(), addresses: divideULA(netip.MustParsePrefix(ula))}
+	cluster := &cluster{
+		machine:     f.machine(),
+		addresses:   divideULA(netip.MustParsePrefix(ula)),
+		trustDomain: testName,
+		signMesh:    signMesh,
+	}
 	var completed []*pb.BootstrapStep
 	err := cluster.setUp(ctx, func(step *pb.BootstrapStep) {
 		if step.GetState() == pb.BootstrapState_BOOTSTRAP_STATE_COMPLETE {
@@ -218,7 +272,7 @@ func (f *fakeMachine) setUpWith(ctx context.Context, ula string) ([]*pb.Bootstra
 // stepUnits are what each step starts in the machine.
 func stepUnits() []string {
 	return []string{
-		addressesUnit, kubeadmUnit, cniUnit, gatewayUnit, istioUnit,
+		addressesUnit, kubeadmUnit, cniUnit, gatewayUnit, meshCAProgram, istioUnit,
 	}
 }
 
@@ -269,9 +323,9 @@ func TestSetUpOnEveryBoot(t *testing.T) {
 		results, err = machine.setUp(t.Context())
 		checkSetUp(t, machine, results, err)
 		if want := slices.DeleteFunc(stepUnits(), func(unit string) bool {
-			return unit == kubeadmUnit
+			return unit == kubeadmUnit || unit == meshCAProgram
 		}); !reflect.DeepEqual(machine.ran, want) {
-			t.Errorf("after a boot ran %q, want %q without kubeadm init", machine.ran, want)
+			t.Errorf("after a boot ran %q, want %q without kubeadm init and a new mesh CA", machine.ran, want)
 		}
 	})
 }
@@ -297,7 +351,8 @@ func TestSetUpFinishesAnInterruptedStep(t *testing.T) {
 					}
 					results, err := machine.setUp(t.Context())
 					checkSetUp(t, machine, results, err)
-					again := func(unit string) bool { return unit == addressesUnit }
+					// The mesh CA's program ends with drydock.
+					again := func(unit string) bool { return unit == addressesUnit || unit == meshCAProgram }
 					ran := slices.DeleteFunc(machine.ran, again)
 					if want := slices.DeleteFunc(stepUnits(), again); !reflect.DeepEqual(ran, want) {
 						t.Errorf("ran %q, want each unit once", ran)
@@ -342,8 +397,9 @@ func TestSetUpStopsAtTheStepThatFails(t *testing.T) {
 			if !errors.Is(err, unitError) || len(results) != index {
 				t.Fatalf("setUp() = %v, %v", results, err)
 			}
-			if want := step.name + ": " + unit + ": "; !strings.HasPrefix(err.Error(), want) ||
-				!strings.Contains(err.Error(), "journal of ") {
+			if want := step.name + ": " + unit + ": "; unit != meshCAProgram &&
+				(!strings.HasPrefix(err.Error(), want) || !strings.Contains(err.Error(), "journal of ")) ||
+				!strings.HasPrefix(err.Error(), step.name+": ") {
 				t.Errorf("error = %q", err)
 			}
 			if want := stepUnits()[:index+1]; !reflect.DeepEqual(machine.started, want) {
@@ -448,6 +504,7 @@ func TestSetUpGivesTheUnitsTheirEnvironment(t *testing.T) {
 			"CLUSTER_NODE_ADDRESS=fd18:4f1c:14d::1",
 			"CLUSTER_POD_RANGE=fd18:4f1c:14d:100::/56",
 			"CLUSTER_SERVICE_RANGE=fd18:4f1c:14d:200::/112",
+			"CLUSTER_TRUST_DOMAIN=" + testName,
 		}; !reflect.DeepEqual(machine.environment, want) {
 			t.Errorf("environment = %q, want %q", machine.environment, want)
 		}
