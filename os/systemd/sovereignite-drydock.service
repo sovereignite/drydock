@@ -4,6 +4,13 @@
 [Unit]
 Description=Sovereignite Kubernetes bootstrap service
 Requires=sovereignite-drydock.socket
+# drydock calls admiralty and armory on their sockets. admiralty signs the first CA
+# of the mesh only with the key hardware unlocked.
+Requires=sovereignite-admiralty.socket sovereignite-armory.socket sovereignite-armory.service
+After=sovereignite-admiralty.socket sovereignite-armory.socket sovereignite-armory.service
+# drydock sets up the cluster in the Kubernetes machine, which nothing else starts.
+# Not After=: the machine starts after drydock, which waits for it itself.
+Wants=systemd-nspawn@kubernetes.service
 
 [Service]
 ExecStart=/usr/bin/sovereignite-drydock

@@ -72,10 +72,12 @@ each other, and their connections stay open. For a list of root CAs that changes
 istiod needs `ISTIO_MULTIROOT_MESH=true`.
 
 After a restart of the host, admiralty cannot sign until the user has entered the
-PIN. A cluster whose mesh has a CA needs no signature and comes back without the
-PIN. If the renewal is due, `GetStatus` says that it waits for the PIN, and the
-next `StartBootstrap` call tries again. Only a cluster whose mesh has no CA yet
-returns admiralty's error, with armory's reason.
+PIN, and drydock does not start before: its service starts after
+`sovereignite-armory.service`. The cluster comes back after the PIN. If the key
+hardware is locked when the renewal is due, the mesh goes on with its CA,
+`GetStatus` says that the renewal waits for the PIN, and the next `StartBootstrap`
+call tries again. Only a cluster whose mesh has no CA yet returns admiralty's error,
+with armory's reason.
 
 ## Status
 
@@ -99,7 +101,10 @@ go test ./...
 
 drydock runs on the host, with the systemd units
 `os/systemd/sovereignite-drydock.{socket,service}`. It calls admiralty and armory
-on their sockets. The machine needs the same program for the step `mesh-ca`.
+on their sockets, and its service starts after them and after
+`sovereignite-armory.service`. The service starts the Kubernetes machine
+(`systemd-nspawn@kubernetes.service`), which nothing else starts. The machine needs
+the same program for the step `mesh-ca`.
 
 ## License
 
