@@ -76,7 +76,7 @@ func portConfig(server *drydock.Server, trust pb.TrustClient, keys pb.KeysClient
 		Service:     "drydock",
 		Register:    server.RegisterGrpcServer,
 		Calls:       []string{pb.Bootstrap_GetStatus_FullMethodName},
-		Certificate: network.MachineCertificate(network.Chain(trust), network.Sign(keys)),
+		Certificate: network.PortCertificate(keys),
 		Owner:       network.Owner(trust),
 	}
 }

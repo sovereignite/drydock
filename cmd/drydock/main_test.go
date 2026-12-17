@@ -89,7 +89,10 @@ type machine struct {
 	pb.TrustClient
 	pb.KeysClient
 
+	// identity is the machine's identity key, port the key that armory has for the
+	// port.
 	identity identity
+	port     identity
 	owner    string
 
 	request []byte
@@ -100,10 +103,10 @@ func (m *machine) GetOwner(context.Context, *emptypb.Empty, ...grpc.CallOption) 
 	return &pb.GetOwnerResponse{OwnerSpiffeId: m.owner}, nil
 }
 
-func (m *machine) GetMachineCertificate(
+func (m *machine) GetPortCertificate(
 	context.Context, *emptypb.Empty, ...grpc.CallOption,
-) (*pb.GetMachineCertificateResponse, error) {
-	return &pb.GetMachineCertificateResponse{CertificateChainDer: [][]byte{m.identity.der}}, nil
+) (*pb.GetPortCertificateResponse, error) {
+	return &pb.GetPortCertificateResponse{CertificateChainDer: [][]byte{m.port.der, m.identity.der}}, nil
 }
 
 func (m *machine) SignHandshake(
@@ -111,7 +114,7 @@ func (m *machine) SignHandshake(
 ) (*pb.SignHandshakeResponse, error) {
 	text := strings.Repeat(" ", 64) + "TLS 1.3, server CertificateVerify\x00"
 	digest := sha256.Sum256(append([]byte(text), request.GetTranscriptHash()...))
-	signature, err := m.identity.key.Sign(rand.Reader, digest[:], crypto.SHA256)
+	signature, err := m.port.key.Sign(rand.Reader, digest[:], crypto.SHA256)
 	return &pb.SignHandshakeResponse{Signature: signature}, err
 }
 
@@ -130,7 +133,7 @@ func TestTheApplicationMayOnlyAskForTheStatus(t *testing.T) {
 	t.Parallel()
 
 	application := newIdentity(t)
-	m := &machine{identity: newIdentity(t), owner: application.name}
+	m := &machine{identity: newIdentity(t), port: newIdentity(t), owner: application.name}
 	config := portConfig(drydock.NewServer(drydock.NewMachine(machineName), signMeshCA(m)), m, m)
 	networktest.OnLoopback(&config)
 	port, err := network.NewPort(config)
@@ -154,7 +157,7 @@ func TestTheApplicationMayOnlyAskForTheStatus(t *testing.T) {
 				Certificates:       []tls.Certificate{{Certificate: [][]byte{caller.der}, PrivateKey: caller.key}},
 				InsecureSkipVerify: true, //nolint:gosec // VerifyPeerCertificate compares it.
 				VerifyPeerCertificate: func(certificates [][]byte, _ [][]*x509.Certificate) error {
-					if !reflect.DeepEqual(certificates, [][]byte{m.identity.der}) {
+					if !reflect.DeepEqual(certificates, [][]byte{m.port.der, m.identity.der}) {
 						return errors.New("this is another machine")
 					}
 					return nil
