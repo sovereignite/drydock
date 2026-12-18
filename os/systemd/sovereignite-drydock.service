@@ -27,8 +27,6 @@ ProtectHome=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
 ProtectSystem=strict
-# AF_NETLINK is for the list of the machine's networks: without an owner, drydock
-# answers only callers on the network of the network card.
-RestrictAddressFamilies=AF_UNIX AF_INET6 AF_NETLINK
+RestrictAddressFamilies=AF_UNIX AF_INET6
 RestrictSUIDSGID=yes
 LockPersonality=yes
