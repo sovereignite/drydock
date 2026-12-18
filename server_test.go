@@ -122,7 +122,8 @@ func TestGetStatusFollowsStartBootstrap(t *testing.T) {
 		}
 		checkStatus(t, server, inProgressState, "cni", "being set up")
 		checkSteps(t, server,
-			completeState, completeState, inProgressState, notStartedState, notStartedState, notStartedState, notStartedState)
+			completeState, completeState, inProgressState, notStartedState, notStartedState, notStartedState, notStartedState,
+			notStartedState, notStartedState)
 		return errors.New("no network")
 	}
 	_, err := server.StartBootstrap(t.Context(), testRequest())
@@ -130,7 +131,8 @@ func TestGetStatusFollowsStartBootstrap(t *testing.T) {
 		t.Fatalf("StartBootstrap() = %v", err)
 	}
 	checkStatus(t, server, failedState, "cni", "no network")
-	checkSteps(t, server, completeState, completeState, failedState, notStartedState, notStartedState, notStartedState, notStartedState)
+	checkSteps(t, server, completeState, completeState, failedState,
+		notStartedState, notStartedState, notStartedState, notStartedState, notStartedState, notStartedState)
 	failed, err := server.GetStatus(t.Context(), &emptypb.Empty{})
 	if err != nil {
 		t.Fatal(err)
@@ -145,7 +147,8 @@ func TestGetStatusFollowsStartBootstrap(t *testing.T) {
 		if unit == addressesUnit {
 			checkStatus(t, server, inProgressState, "addresses", "being set up")
 			checkSteps(t, server,
-				inProgressState, completeState, notStartedState, notStartedState, notStartedState, notStartedState, notStartedState)
+				inProgressState, completeState, notStartedState, notStartedState, notStartedState, notStartedState, notStartedState,
+				notStartedState, notStartedState)
 		}
 		return nil
 	}
@@ -268,7 +271,9 @@ func TestTheClusterComesBackWhileTheKeyHardwareIsLocked(t *testing.T) {
 					t.Error("admiralty was asked for a signature")
 				}
 				// kubeadm made the cluster's other CAs in its one run.
-				if want := []string{addressesUnit, cniUnit, gatewayUnit, istioUnit, wireguardUnit}; !reflect.DeepEqual(m.ran, want) {
+				if want := []string{
+					addressesUnit, cniUnit, gatewayUnit, istioUnit, networkDNSUnit, ipfsUnit, wireguardUnit,
+				}; !reflect.DeepEqual(m.ran, want) {
 					t.Errorf("ran %q, want %q", m.ran, want)
 				}
 				if !reflect.DeepEqual(m.cluster, environment) {
@@ -317,12 +322,13 @@ func TestAClusterWithoutAMeshCANeedsThePIN(t *testing.T) {
 			t.Fatalf("StartBootstrap() = %v", err)
 		}
 		checkStatus(t, server, failedState, "mesh-ca", "the key hardware is locked")
-		checkSteps(t, server, completeState, completeState, completeState, completeState, failedState, notStartedState, notStartedState)
+		checkSteps(t, server, completeState, completeState, completeState, completeState, failedState,
+			notStartedState, notStartedState, notStartedState, notStartedState)
 
 		m.signError, m.ran = nil, nil
 		start(t, server)
 		checkMessage(t, server, "the cluster is set up")
-		if want := []string{addressesUnit, istioUnit, wireguardUnit}; !reflect.DeepEqual(m.ran, want) {
+		if want := []string{addressesUnit, istioUnit, networkDNSUnit, ipfsUnit, wireguardUnit}; !reflect.DeepEqual(m.ran, want) {
 			t.Errorf("after the unlocking ran %q, want %q", m.ran, want)
 		}
 		checkIstiodTakes(t, m.secret)

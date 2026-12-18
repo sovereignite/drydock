@@ -21,15 +21,17 @@ import (
 )
 
 const (
-	testULA       = "fd18:4f1c:14d::/48"
-	testName      = "k51qzi5uqu5dh9ihj4p2v5sl3hxvv27ryx2w0xrsv6jmmqi91t9xp8p9kaipc2"
-	addressesUnit = "cluster-addresses.service"
-	kubeadmUnit   = "kubeadm-init.service"
-	cniUnit       = "cilium-install.service"
-	meshCAProgram = "sovereignite-drydock mesh-ca"
-	gatewayUnit   = "gateway-api-install.service"
-	istioUnit     = "istio-install.service"
-	wireguardUnit = "wireguard-install.service"
+	testULA        = "fd18:4f1c:14d::/48"
+	testName       = "k51qzi5uqu5dh9ihj4p2v5sl3hxvv27ryx2w0xrsv6jmmqi91t9xp8p9kaipc2"
+	addressesUnit  = "cluster-addresses.service"
+	kubeadmUnit    = "kubeadm-init.service"
+	cniUnit        = "cilium-install.service"
+	meshCAProgram  = "sovereignite-drydock mesh-ca"
+	gatewayUnit    = "gateway-api-install.service"
+	istioUnit      = "istio-install.service"
+	networkDNSUnit = "network-dns-install.service"
+	ipfsUnit       = "ipfs-install.service"
+	wireguardUnit  = "wireguard-install.service"
 	// unitAPIServerTimeout is how long kubeadm-init.service waits for the
 	// kube-apiserver.
 	unitAPIServerTimeout = 4 * time.Minute
@@ -83,13 +85,15 @@ const (
 )
 
 var stages = map[string]int{
-	addressesUnit: 1,
-	kubeadmUnit:   kubeadmUnitDone,
-	cniUnit:       2,
-	gatewayUnit:   2,
-	meshCAProgram: 2,
-	istioUnit:     2,
-	wireguardUnit: 3,
+	addressesUnit:  1,
+	kubeadmUnit:    kubeadmUnitDone,
+	cniUnit:        2,
+	gatewayUnit:    2,
+	meshCAProgram:  2,
+	istioUnit:      2,
+	networkDNSUnit: 2,
+	ipfsUnit:       2,
+	wireguardUnit:  3,
 }
 
 func newFakeMachine() *fakeMachine {
@@ -274,7 +278,8 @@ func (f *fakeMachine) setUpWith(ctx context.Context, ula string) ([]*pb.Bootstra
 // stepUnits are what each step starts in the machine.
 func stepUnits() []string {
 	return []string{
-		addressesUnit, kubeadmUnit, cniUnit, gatewayUnit, meshCAProgram, istioUnit, wireguardUnit,
+		addressesUnit, kubeadmUnit, cniUnit, gatewayUnit, meshCAProgram, istioUnit, networkDNSUnit, ipfsUnit,
+		wireguardUnit,
 	}
 }
 
